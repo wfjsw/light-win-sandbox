@@ -1213,6 +1213,9 @@ One wake per empty→non-empty transition (`publish`/`send`) and the session thr
 are in place as well; both are neutral in this isolated bench and aimed at bursts and a loaded box.
 `SignalObjectAndWait` between the signal and the wait was *slower* here (2× on the pass path,
 measured) and is not used.
+`SBX_AFF=<cpu>` pins the session thread (`SetThreadAffinityMask`, opt-in). Min-of-5 on one SMT sibling
+pair: reads −11 % (77 vs 87 µs), writes +6 % (313 vs 294 µs); probe-side or both pinned are
+neutral — an opt-in knob, not a default.
 
 ## 17. Arming
 
