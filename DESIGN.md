@@ -1198,6 +1198,18 @@ The worker cannot reach the section by name, so there is no name to squat and no
 (the earlier text noted the absence of that check on the pipe; the question disappeared with
 the pipe).
 
+**Wake cost, and the spin.** `_probe/perfbench.exe` measures one open+close per iteration over
+a raw `syscall` (hook bypassed) and over the hook. Raw read is 34 µs, relayed 117 µs; raw write
+194 µs, relayed 303 µs. `allow` and `pass` are the *same* number: the broker's own open is lost
+in the wake, the two cross-process wakeups are the whole cost. `recv_timeout` therefore spins
+`SPIN` iterations before it blocks and moves the `peer_dead` wait behind the spin — reads fall to
+85–100 µs, writes stay flat (they outlast any sane budget; 4 000 spins overshoot and make writes
+worse). A `WaitOnAddress`/`WakeByAddressSingle` pair on the head word was tried and reverted: the
+pair only wakes threads **in the same process** (documented), so every cross-process wake was
+missed and the worker hung. Candidates after that are keyed events
+(`NtWaitForKeyedEvent`, per-offset keys, object duplicated like the events) or mapping the
+section at one fixed address in both processes.
+
 ## 17. Arming
 
 The worker's application code must not run before the hook reports ARMED (detours installed,

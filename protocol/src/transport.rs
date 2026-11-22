@@ -66,8 +66,6 @@ extern "system" {
     fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
     fn SetEvent(handle: *mut c_void) -> i32;
     fn SwitchToThread() -> i32;
-    fn WaitOnAddress(addr: *const c_void, cmp: *const c_void, size: usize, ms: u32) -> i32;
-    fn WakeByAddressSingle(addr: *const c_void);
 }
 
 /// One end of the channel. `base` is the local mapping, `mine` is the offset of
@@ -214,15 +212,11 @@ impl Endpoint {
             if ms != 0 && started.elapsed().as_millis() >= ms as u128 {
                 return Err("timeout".to_string());
             }
-            let seen = self.u64_at(self.their_head);
-            unsafe {
-                WaitOnAddress(
-                    (self.base + self.their_head) as *const c_void,
-                    &seen as *const u64 as *const c_void,
-                    8,
-                    if ms == 0 { INFINITE } else { ms },
-                )
-            };
+            if self.ev_in != 0 {
+                unsafe { WaitForSingleObject(self.ev_in as *mut c_void, 100) };
+            } else {
+                unsafe { SwitchToThread() };
+            }
         }
     }
 
@@ -277,9 +271,9 @@ impl Endpoint {
         }
         // Head last: until it moves the slot is invisible to the reader.
         self.set_u64_at(self.my_head, head + 1);
-        // The peer waits on this very word (`WaitOnAddress`); the call is a
-        // user-mode futex wake, no event object and no `SetEvent`.
-        unsafe { WakeByAddressSingle((self.base + self.my_head) as *const c_void) };
+        if self.ev_out != 0 {
+            unsafe { SetEvent(self.ev_out as *mut c_void) };
+        }
         Ok(())
     }
 }

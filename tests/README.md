@@ -224,5 +224,6 @@ list).
 | `evtprobe.exe` | creates and opens the named event `sbx-evt-1`, prints both win32 codes | `objrules` |
 | `keyedprobe.exe` [path] | two `NtCreateKeyedEvent` calls on one key, prints the statuses | `objrules` |
 | `dirprobe.exe` [path] | opens the directory object (`RPC Control` by default), prints the status | `objrules` |
+| `perfbench.exe (raw|hook) (read|write) <path> [n]` | open+close loop over a hand-written raw `syscall` stub vs the hook relay, prints ns/op | — (benchmark, not a case) |
 | `cpwnull.exe <log> <child-exe> <child-log>` | `CreateProcessInternalW` with a NULL `lpProcessInformation` — the child must still be adopted and resumed. (`CreateProcessW` itself rejects NULL `pi` with 87, measured, so the probe goes one level down) | `cpwnull` |
 | `rootmatrix.exe` (no log, prints to stdout) | which `(RootDirectory, name)` combinations the kernel accepts at all — the pin for "drop the root, keep the name" instead of an assumption; not driven by a case, run it by hand after a Windows change | — |
