@@ -1,0 +1,17 @@
+[package]
+name = "hook"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+# The broker loads `sbbroker_hook.dll` from its own directory: name the artifact
+# here so `cargo build` produces the file the broker looks for, with no copy step
+# that can silently go stale.
+name = "sbbroker_hook"
+path = "src/lib.rs"
+
+[dependencies]
+protocol.workspace = true
+detours.workspace = true
+detours-sys.workspace = true

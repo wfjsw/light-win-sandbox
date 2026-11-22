@@ -1,0 +1,20 @@
+[package]
+name = "sbbroker"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "sbbroker"
+path = "src/main.rs"
+
+# The library behind the binary. Same name as the bin: the artifacts differ
+# (`sbbroker.exe` vs `libsbbroker.rlib`), so `target/release/sbbroker.exe` — the
+# path build.sh and the tests use — stays what it was.
+[lib]
+name = "sbbroker"
+path = "src/lib.rs"
+
+[dependencies]
+protocol = { workspace = true }
+detours-sys = { workspace = true }
+winapi = "0.3.9"

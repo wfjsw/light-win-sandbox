@@ -1,0 +1,8 @@
+# The hook DLL must not depend on VCRUNTIME140/api-ms-win-crt: under the
+# restricted worker token a LoadLibrary of a CRT-linked DLL fails with
+# STATUS_DLL_NOT_FOUND while a statically linked one loads fine (measured).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

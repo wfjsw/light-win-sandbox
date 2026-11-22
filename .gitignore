@@ -1,0 +1,17 @@
+/target
+target/
+*.pdb
+# IDA database + Windows system copy used for symbolization
+_artifacts/rev/
+# apply.sh scratch
+_artifacts/gate/.applied-*
+# harness scratch logs
+_*.out
+_*.err
+# analysis scratch: helper heredocs, throwaway policy files and scripts
+_*.txt
+_*.pl
+_sig/
+*.out
+.claude/run/scope.d
+*.obj

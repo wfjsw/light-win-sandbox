@@ -1,0 +1,16 @@
+[workspace]
+members = ["protocol", "broker", "hook"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+protocol = { path = "protocol" }
+detours-sys = { path = "../detours-sys" }
+detours = { path = "../detours" }
+
+[profile.release]
+panic = "abort"
+lto = true
