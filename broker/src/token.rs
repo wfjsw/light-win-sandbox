@@ -412,7 +412,11 @@ pub fn token_for_level(level: Level) -> Result<HANDLE, String> {
     // `CREATOR OWNER` to the children it creates; `C:\Users` / `C:\` grant
     // `Users`/`Everyone` traverse. `S-1-5-15`/`S-1-5-12` stay as the loader floor
     // (`\KnownDlls`, `\Sessions\N`, the desktop only carry package ACEs).
-    let extras = [1 /* Everyone */, 11 /* INTERACTIVE */, 18 /* RestrictedCode */, 27 /* Users */, 67 /* AnyPackage */];
+    // Authenticated Users is the group half of the user identity: a directory the user
+    // does not own but may write (an admin-owned tree, `%PUBLIC%` children) grants `AU`,
+    // not the user SID. Without it a create there fails 0xC0000022 while the same
+    // create succeeds at `--level none` (measured on `_probe/__logs`).
+    let extras = [1 /* Everyone */, 17 /* AuthenticatedUsers */, 11 /* INTERACTIVE */, 18 /* RestrictedCode */, 27 /* Users */, 67 /* AnyPackage */];
     match level {
         Level::None => Ok(null_mut()),
         Level::Untrusted | Level::Restricted => {

@@ -38,7 +38,7 @@ ICACLS=$CROOT/Windows/System32/icacls.exe
 PUB_UNIX=$CROOT/Users/Public
 
 # The case list lives up here so `--list` works before any profile probing.
-CASES='chain gate reg ceiling storm kill bigframe ringstorm sbxbogus bypass filecreate regcreate objrules levels joblimits dll win32 win32_loop natex natex_ex natex_bogus natex32 cross64_32 cross32_64 cross32_32 attr32 reg32 console purge keep cpwnull'
+CASES='chain gate reg ceiling storm kill bigframe ringstorm sbxbogus bypass filecreate regcreate objrules levels joblimits dll win32 win32_loop natex natex_ex natex_bogus natex32 cross64_32 cross32_64 cross32_32 attr32 reg32 console gui purge keep cpwnull'
 usage() {
   cat <<EOF
 usage: bash tests/run.sh [case ...]
@@ -990,10 +990,24 @@ console_round() { # <variant> <VAR=VAL...>
   fi
 }
 
+
 case_console() {
   console_round pipe
   console_round shown SBX_CONSOLE=1
   console_round hidden SBX_NOWIN=1
+}
+
+case_gui() {
+  # A GUI worker must get a window station and a desktop off the stock ACLs: both
+  # carry a `RestrictedCode` ACE, so no DACL is written for GUI. guiwin registers
+  # a class, creates a top-level window and reads the screen metrics; a worker
+  # that cannot reach the desktop dies in user32 init and prints nothing.
+  cap run 'default pass' "$PROBE_BS/guiwin.exe" "$LOG_WIN_BS\\gui.log" 700
+  local out; out=$(cat "$CASE_OUT")
+  printf '%s' "$out" | grep -q 'create hwnd=0x' \
+    && ok 'gui: window created on the shared desktop' || bad gui "$out"
+  grep -q 'final valid=1 visible=1' "$LOG_WIN/gui.log" 2>/dev/null \
+    && ok 'gui: window stayed valid and visible' || bad gui "log: $(cat "$LOG_WIN/gui.log" 2>/dev/null)"
 }
 
 case_natex_bogus() {

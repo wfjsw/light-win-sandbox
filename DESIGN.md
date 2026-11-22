@@ -26,7 +26,7 @@ older matrices are history, §13.2), and what has never been measured is listed 
 |---|---|
 | Goal | Run an untrusted program under a restricted token at Low integrity whose restricted SID list denies by default and that owns exactly one writable directory, and let it do useful work only through handles the supervisor hands it. |
 | Success criterion | A worker can start, print, read System32, write its one granted directory, and open a broker-proxied handle; everything the policy does not grant is denied at kernel access-check time — the hook is a *broker*, not the security boundary. |
-| Non-goals (v2) | Full desktop/GUI sandboxing, Windows Store package identity, multi-tenant broker clusters, **E32** (ARM32/x86-on-ARM) fidelity, seam-free fork emulation. AppContainer identity and filtering are gone as well: there is no profile, no package SID and no lowbox token (§4). |
+| Non-goals (v2) | (no private desktop per worker and no hWnd/input brokering: a GUI worker draws on the shared `Default` desktop, §16) Windows Store package identity, multi-tenant broker clusters, **E32** (ARM32/x86-on-ARM) fidelity, seam-free fork emulation. AppContainer identity and filtering are gone as well: there is no profile, no package SID and no lowbox token (§4). |
 
 The design follows Chrome's shape — restricted token → LowBox token → suspended creation →
 import-table hook → job — but keeps every decision traceable and small enough to audit.
@@ -110,7 +110,7 @@ that failed before it was found:
 
 | Level | restricted list | grant SID | Intent |
 |---|---|---|---|
-| `untrusted` | NULL, user, S-1-5-15, S-1-5-12 | S-1-0-0 | strictest usable; grants only the level's own dirs |
+| `untrusted` | NULL, user, AU, S-1-5-15, S-1-5-12 | S-1-0-0 | strictest usable; grants only the level's own dirs |
 | `restricted` | same | S-1-0-0 | as above, the level web content would get |
 | `limited` | same, grant `S-1-5-12` | S-1-5-12 | the work dir belongs to a SID only restricted tokens hold |
 | `interactive` | same, grant `S-1-5-15` | S-1-5-15 | grants reachable by any AppContainer |
@@ -118,10 +118,15 @@ that failed before it was found:
 
 - **NULL SID** (`S-1-0-0`): nothing in a stock system grants it, so the restricted half
   denies by default. **No DACL is ever written**: the token carries the SIDs the stock ACLs
-  already grant (the user, `Everyone`, `INTERACTIVE`, `Users`), and the stage/work dirs live in
+  already grant (the user, `Authenticated Users`, `Everyone`, `INTERACTIVE`, `Users`), and the stage/work dirs live in
   the caller's `%TEMP%` where those ACEs already are. A restricted SID may not carry
   `SE_GROUP_USE_FOR_DENY_ONLY` on 10.0.26200 — `CreateRestrictedToken` answers 87 for *any*
   non-zero attribute (4 SIDs × 4 values measured) — so the deny-only part rides on `LUA_TOKEN`.
+- **A create that asks for `DELETE` needs `FILE_DELETE_CHILD` on the parent**, which `AU:M`
+  and `Users:RX` do not carry: `NtCreateFile`/`CreateFileW` with `DELETE` in the mask fails
+  `0xC0000022` on such a directory at a restricted level, while the same call succeeds at `--level
+  none` or through an `allow` rule (broker token, measured on `_probe/__logs` and `C:\Users\Public`).
+  `pass` is working as designed here - it is the caller's token that lacks the right, not the path.
 - **`S-1-5-15` and `S-1-5-12` are the boot floor**: `\KnownDlls`, `\Sessions\N` and the desktop
   carry only `ALL APPLICATION PACKAGES` ACEs. Without them the loader dies before the hook is
   mapped (`0xC0000022` at the stage `LoadLibraryW`, the child never publishes `Ldr`).
@@ -928,7 +933,7 @@ native child probe copies the child image there when it can write, and
 | Reparse points / 8.3 | A grant root containing them compares unequal to the resolved name | documented, not resolved (§6.6) |
 | WOW64 | 32-bit leg is the newest code: helper, resume-before-arm, PEB list | its own hook width, own helper, own cases (§13) |
 | Fork fidelity | the child's own `NtCreateThreadEx` is still not hooked (the section itself is handed over and the process is brokered, §7.2) | v2 targets `CreateProcess`-style forks; thread enumeration stays the caller's |
-| GUI | `WinSta0`/desktop DACLs lack `ALL APPLICATION PACKAGES` | console-only |
+| GUI | `WinSta0` and the `Default` desktop grant `S-1-5-12` full access on stock 10.0.26200, so a worker gets a station, a desktop and a visible window at every level (`gui` case); nothing writes a DACL | works on the shared desktop; private desktop and hWnd brokering are not implemented |
 | Handle leak in broker | Long-lived worker grows the broker table | duplicates are closed by the worker; table is per-session and torn down |
 | Adopt identity is heuristic | `adopted_ok` checks parent, thread count and age, so a foreign process that happens to match can still be adopted, and a slow (`>60 s`) legitimate child is refused | accept (§5.5); the harder properties would need a pid *and* a kernel namespace check the frame does not carry |
 | No `PROCESS_DUP_HANDLE` by default | A caller that opened a pid for reading only cannot duplicate from that handle and must `OpenProcess` again (a second, separately decided open) | accept for now — open product decision (§13.3, §14) |
