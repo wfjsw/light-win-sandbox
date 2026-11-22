@@ -28,6 +28,8 @@ const ARMED_TIMEOUT_MS: u32 = 15_000;
 #[link(name = "kernel32")]
 extern "system" {
     fn CloseHandle(h: HANDLE) -> i32;
+    fn GetCurrentThread() -> HANDLE;
+    fn SetThreadPriority(h: HANDLE, prio: i32) -> i32;
     fn GetProcessId(process: HANDLE) -> u32;
     fn GetExitCodeProcess(h: HANDLE, code: *mut u32) -> i32;
     fn GetLastError() -> u32;
@@ -185,7 +187,10 @@ fn session(
     shared: &Arc<Shared>,
     bind: mpsc::Receiver<(u32, usize, crate::shm::Chan, bool)>,
     armed: mpsc::Sender<bool>,
-) {
+) {  // The session thread answers every relayed call; at NORMAL it loses the wake
+    // to whatever else the box runs. One step up is enough and stays polite
+    // (measured by perfbench).
+    unsafe { SetThreadPriority(GetCurrentThread(), 1 /*ABOVE_NORMAL*/) };
 
     let (worker_pid, worker, chan, _native) = match bind.recv_timeout(Duration::from_secs(15)) {
         Ok((pid, addr, chan, native)) => (pid, addr as HANDLE, chan, native),

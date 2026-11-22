@@ -1209,6 +1209,10 @@ pair only wakes threads **in the same process** (documented), so every cross-pro
 missed and the worker hung. Candidates after that are keyed events
 (`NtWaitForKeyedEvent`, per-offset keys, object duplicated like the events) or mapping the
 section at one fixed address in both processes.
+One wake per empty→non-empty transition (`publish`/`send`) and the session thread at `ABOVE_NORMAL`
+are in place as well; both are neutral in this isolated bench and aimed at bursts and a loaded box.
+`SignalObjectAndWait` between the signal and the wait was *slower* here (2× on the pass path,
+measured) and is not used.
 
 ## 17. Arming
 

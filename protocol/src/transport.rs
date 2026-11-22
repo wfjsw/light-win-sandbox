@@ -241,15 +241,20 @@ impl Endpoint {
     }
 
     /// Publish one message, waiting for a free slot.
-    pub fn send(&self, bytes: &[u8]) -> Result<(), String> {
+    /// Publish one frame. Returns whether the ring was empty: only then does the
+    /// peer need a wake, so only then may the caller signal — a ring that was
+    /// already non-empty was signalled on its own transition (coalesced wakes).
+    fn publish(&self, bytes: &[u8]) -> Result<bool, String> {
         if bytes.len() > SLOT - 4 {
             return Err(format!("message too big: {}", bytes.len()));
         }
         let head = self.u64_at(self.my_head);
         let mut spins = 0u32;
+        let mut tail_last = 0u64;
         loop {
             let tail = self.u64_at(self.my_tail);
             if head.wrapping_sub(tail) < SLOTS as u64 {
+                tail_last = tail;
                 break;
             }
             // The ring is the backpressure and only the peer advances `tail`, so a
@@ -271,7 +276,11 @@ impl Endpoint {
         }
         // Head last: until it moves the slot is invisible to the reader.
         self.set_u64_at(self.my_head, head + 1);
-        if self.ev_out != 0 {
+        Ok(head == tail_last)
+    }
+
+    pub fn send(&self, bytes: &[u8]) -> Result<(), String> {
+        if self.publish(bytes)? && self.ev_out != 0 {
             unsafe { SetEvent(self.ev_out as *mut c_void) };
         }
         Ok(())
