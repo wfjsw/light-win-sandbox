@@ -3,6 +3,7 @@
 //!
 //! Usage: sbbroker [--policy FILE] [--keep] [--nojob]
 //!     [--hit-log PATH] [--dll PATH] [--cwd DIR] [--probe] [--plain]
+//!     [--backend broker|psec]
 //!     [--] APP [ARG…]
 
 fn main() {

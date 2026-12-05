@@ -33,6 +33,7 @@
 
 mod acl;
 mod early;
+mod psec;
 mod objects;
 mod paths;
 mod rules;
@@ -76,8 +77,29 @@ pub fn wintest() {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// Broker decisions only (default).
+    Broker,
+    /// Also let the kernel enforce the file policy through a Process Security
+    /// Environment; the broker keeps the hook and the teardown.
+    Psec,
+}
+
+impl Backend {
+    fn parse(s: &str) -> Result<Self, Error> {
+        match s {
+            "broker" => Ok(Self::Broker),
+            "psec" => Ok(Self::Psec),
+            _ => Err(format!("bad --backend: {s} (broker|psec)").into()),
+        }
+    }
+}
+
 pub struct Shared {
     pub token: HANDLE,
+    /// Backend chosen for launches (`broker` or `psec`).
+    pub backend: Backend,
     pub job: HANDLE,
     pub dll: String,
     /// 32-bit hook for WOW64 children; empty when not built.
@@ -167,6 +189,8 @@ pub struct Config {
     pub plain: bool,
     /// Security level; `--plain` forces [`token::Level::None`].
     pub level: token::Level,
+    /// Kernel-side enforcement (`psec`) or broker-only (default).
+    pub backend: Backend,
     /// Job `ActiveProcessLimit`, 0 = no cap.
     pub job_procs: u32,
     /// Job process and job memory cap in MB, 0 = no cap.
@@ -207,6 +231,7 @@ impl Default for Config {
             plain: false,
             // The restricted ladder is the default: no profile and no DACL write.
             level: token::Level::Restricted,
+            backend: Backend::Broker,
             job_procs: 0,
             job_mem_mb: 0,
             job_prio: 0x4000, // below normal
@@ -289,6 +314,10 @@ fn parse_argv(argv: &[String]) -> Result<Config, Error> {
     let mut probe = false;
     let mut plain = false;
     let mut level = token::Level::Restricted;
+    let mut backend = match std::env::var("SBX_BACKEND") {
+        Ok(v) => Backend::parse(&v)?,
+        Err(_) => Backend::Broker,
+    };
     let mut job_procs = 0u32;
     let mut job_mem_mb = 0u32;
     let mut job_prio = 0x4000u32;
@@ -337,6 +366,7 @@ fn parse_argv(argv: &[String]) -> Result<Config, Error> {
                 level = token::Level::None;
             }
             "--level" => level = token::Level::parse(value(argv, &mut i, "--level")?)?,
+            "--backend" => backend = Backend::parse(value(argv, &mut i, "--backend")?)?,
             "--nojob" => no_job = true,
             "--job-procs" => job_procs = value(argv, &mut i, "--job-procs")?.parse().map_err(|_| "bad --job-procs")?,
             "--job-mem" => job_mem_mb = value(argv, &mut i, "--job-mem")?.parse().map_err(|_| "bad --job-mem")?,
@@ -370,6 +400,7 @@ fn parse_argv(argv: &[String]) -> Result<Config, Error> {
         probe,
         plain,
         level,
+        backend,
         job_procs,
         job_mem_mb,
         job_prio,
@@ -627,6 +658,7 @@ fn run_inner(config: &Config) -> Result<(), Error> {
 
     let shared = Arc::new(Shared {
         token,
+        backend: args.backend,
         job,
         dll: staged.to_string_lossy().into_owned(),
         dll32: staged32.clone(),
@@ -871,6 +903,16 @@ fn spawn_worker(shared: &Arc<Shared>, app: &str, cmdline: &str, cwd: &str) -> Re
     let desktop = shared.desktop_name.lock().unwrap().clone();
     // The pipe name is derived from the worker's pid, so creation comes first
     // and arming second; the child is still suspended meanwhile.
+    // Fail closed before the child exists: an unsupported host or untranslatable
+    // policy must not silently give the weaker broker-only path.
+    let psec_env = if shared.backend == Backend::Psec {
+        let rules = shared.policy.lock().unwrap().rules.origin.clone();
+        let env = psec::env_from_policy(&rules)?;
+        eprintln!("[main] backend=psec");
+        Some(env)
+    } else {
+        None
+    };
     let spawned = spawn::spawn_suspended(
         shared.token,
         shared.job,
@@ -883,6 +925,7 @@ fn spawn_worker(shared: &Arc<Shared>, app: &str, cmdline: &str, cwd: &str) -> Re
         &shared.pipe_base,
         &shared.restricted_sid,
         desktop.as_deref(),
+        psec_env.as_ref().map(|e| e.0),
     )?;
     eprintln!("[main] spawned pid={}", spawned.pid);
 

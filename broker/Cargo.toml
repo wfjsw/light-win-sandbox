@@ -18,3 +18,4 @@ path = "src/lib.rs"
 protocol = { workspace = true }
 detours-sys = { workspace = true }
 winapi = "0.3.9"
+flatbuffers = "25"

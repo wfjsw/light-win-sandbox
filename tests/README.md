@@ -51,6 +51,7 @@ broker.
 |---|---|---|
 | `chain` | `forktest.exe` (worker and child), policy `default pass` | the child forks a grandchild: `create=1 err=0` twice, and both children report `child parent=<broker pid>` |
 | `gate` | `cmd.exe /c type C:\Users\Public\sbxsecret.txt`, then `rootopen.exe` | control: `Access is denied` on the bare token; `file C:\Users\Public\* allow` makes the broker hand out `SECRET-42`; `file C:\Windows\win.ini deny` beats the token (`Access is denied`). `gate/rooted`: a root handle plus an **absolute** name opens (`rooted st=0x0` + `ROOTED-SECRET`) and a `deny` on that absolute name answers `st=0xc0000022` — the rules are exact so a concatenated key could not match |
+| `psec` | `--backend psec`; kernel-enforced file list | launch succeeds and the broker reports `backend=psec`; a PSEC deny rule answers `Access is denied` |
 | `early` | `earlymain.exe` + `earlydep.dll` staged in `%LOCALAPPDATA%\SandboxBroker\early` (no `ALL APPLICATION PACKAGES` ACE), policy `file <dir>\* allow` | the static import is resolved during loader init: `dep=42`; the `SBX_NOEARLY` leg must *not* load it |
 | `reg` | `reg.exe query HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion /v ProgramFilesDir` | control: `Program Files` through an `SbxHandle`; `reg \REGISTRY\MACHINE\SOFTWARE\… deny` answers `Access is denied` |
 | `regcreate` | `reg.exe add HKCU\Software\SbxGate /v x /d 1 /f` | `reg \REGISTRY\USER\* deny` answers `Access is denied`; with `reg * allow` the key is created, the value reads back through a query and the key is deleted again |

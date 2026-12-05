@@ -671,6 +671,36 @@ Behavioural rules that keep the loader moving:
 Test: `tests/run.sh early` puts a statically imported DLL in a profile directory the token cannot
 read; the positive leg must load it, the `SBX_NOEARLY` leg must not.
 
+### 7.5 Optional backends (`--backend`)
+
+`broker` (default) puts the decision in the broker. `psec` additionally lets the OS
+enforce the file policy through a Process Security Environment — the shape MXC's
+ProcessContainer uses. The broker still spawns, plants the payload, patches, maps the
+early module, owns the job and tears down; PSEC is extra kernel enforcement, not a
+replacement for the hook.
+
+- The spec is a PSEC FlatBuffer (via the `flatbuffers` crate, schema
+  `ProcessSecurityEnvironment.fbs` v1.1) built from the policy: literal
+  `file <path> allow` → `fs_read_write`, `deny` → `fs_deny`. A trailing `*` is
+  stripped; a rule that still contains a wildcard is skipped rather than
+  approximated.
+- Gated before any child exists: API set
+  `api-win-appmodel-processmodel~securityenvironment`, filesystem-deny in
+  `QueryProcessSecurityEnvironmentSupport`, schema 1.1, build 26100+. A miss is a
+  hard error, never a silent fallback.
+- Launch is `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT`; the OS
+  builds the AppContainer token from the environment, so neither the broker token nor
+  `CreateProcessAsUserW` is used on that path.
+- Adopted children are created by the worker and are outside the broker's
+  environment: they inherit the AppContainer token but not the spec. The hook stays
+  in the child, which is what keeps their brokered decisions identical.
+- Empty lists are legal; a version-only spec is accepted and enforces nothing.
+
+Alternatives from the MXC study: handing the whole launch to `wxc-exec.exe` (hook
+lost) and the VM/session backends (whole-sandbox, hook off). Learning mode
+(`captureDenials: block|allow`, ETL decoded after exit) is the next useful step; see
+§14.
+
 ## 8. Child spawn
 
 Two shapes, one sequence. `CreateProcessInternalW` (kernelbase — what every `CreateProcess*`

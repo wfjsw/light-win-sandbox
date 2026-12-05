@@ -15,6 +15,7 @@ const CREATE_SUSPENDED: u32 = 0x4;
 const CREATE_DETACHED: u32 = 0x8;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
+const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 const STARTF_USESTDHANDLES: u32 = 0x100;
 const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
 const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
@@ -62,6 +63,12 @@ pub struct StartupInfoW {
     pub std_input: HANDLE,
     pub std_output: HANDLE,
     pub std_error: HANDLE,
+}
+
+#[repr(C)]
+pub struct StartupInfoExW {
+    pub startup_info: StartupInfoW,
+    pub lp_attribute_list: *mut c_void,
 }
 
 /// True while the stdout pump still owns the worker's pipe read end. Used to hold
@@ -217,6 +224,29 @@ extern "system" {
     fn CreateJobObjectW(sec: *mut c_void, name: *const u16) -> HANDLE;
     fn SetInformationJobObject(job: HANDLE, class: i32, info: *mut c_void, len: u32) -> i32;
     fn AssignProcessToJobObject(job: HANDLE, process: HANDLE) -> i32;
+    fn CreateProcessW(
+        app: *const u16,
+        cmdline: *mut u16,
+        proc_sec: *mut c_void,
+        thread_sec: *mut c_void,
+        inherit: i32,
+        flags: u32,
+        env: *mut c_void,
+        cwd: *const u16,
+        si: *mut StartupInfoW,
+        pi: *mut ProcessInformation,
+    ) -> i32;
+    fn InitializeProcThreadAttributeList(list: *mut c_void, count: u32, flags: u32, size: *mut usize) -> i32;
+    fn UpdateProcThreadAttribute(
+        list: *mut c_void,
+        flags: u32,
+        attribute: usize,
+        value: *mut c_void,
+        size: usize,
+        prev: *mut c_void,
+        ret: *mut usize,
+    ) -> i32;
+    fn DeleteProcThreadAttributeList(list: *mut c_void);
     fn CreateProcessAsUserW(
         token: HANDLE,
         app: *const u16,
@@ -895,6 +925,7 @@ pub fn spawn_suspended(
     pipe_base: &str,
     restricted_sid: &str,
     desktop: Option<&str>,
+    psec_env: Option<HANDLE>,
 ) -> Result<Spawned, String> {
     unsafe {
         let mut si: StartupInfoW = std::mem::zeroed();
@@ -1023,40 +1054,109 @@ pub fn spawn_suspended(
         // SBX_NOTOKEN passes NULL, i.e. the broker's own token, to separate
         // "import patch broken" from "restricted token broken".
         let token = if std::env::var("SBX_NOTOKEN").is_ok() { null_mut() } else { token };
-        if CreateProcessAsUserW(
-            token,
-            app_w.as_ptr(),
-            cmd.as_mut_ptr(),
-            null_mut(),
-            null_mut(),
-            1,
-            CREATE_SUSPENDED
-                | CREATE_UNICODE_ENVIRONMENT
-                // A worker gets no console by default. With the console left on,
-                // cmd.exe attaches to a console owned by this lowbox session and
-                // roughly every second start then dies with exit code 1 before a
-                // single brokered call (measured: 4 of 8 identical
-                // `cmd /c echo HI` runs produced no output, each leaving the hook
-                // log stopped right after `selftest open`). CREATE_DETACHED 6/6,
-                // CREATE_NO_WINDOW 4/6 — so detached, not "no window", and the two
-                // knobs stay for comparison.
-                | if std::env::var("SBX_NOWIN").is_ok() {
-                    CREATE_NO_WINDOW
-                } else if std::env::var("SBX_CONSOLE").is_ok() {
-                    0
-                } else {
-                    CREATE_DETACHED
-                },
-            if std::env::var("SBX_NOENV").is_ok() {
-                null_mut()
+        let flags = CREATE_SUSPENDED
+            | CREATE_UNICODE_ENVIRONMENT
+            // A worker gets no console by default. With the console left on,
+            // cmd.exe attaches to a console owned by this lowbox session and
+            // roughly every second start then dies with exit code 1 before a
+            // single brokered call (measured: 4 of 8 identical
+            // `cmd /c echo HI` runs produced no output, each leaving the hook
+            // log stopped right after `selftest open`). CREATE_DETACHED 6/6,
+            // CREATE_NO_WINDOW 4/6 — so detached, not "no window", and the two
+            // knobs stay for comparison.
+            | if std::env::var("SBX_NOWIN").is_ok() {
+                CREATE_NO_WINDOW
+            } else if std::env::var("SBX_CONSOLE").is_ok() {
+                0
             } else {
-                env.as_ptr() as *mut c_void
-            },
-            cwd_w.as_ptr(),
-            &mut si,
-            &mut pi,
-        ) == 0
-        {
+                CREATE_DETACHED
+            };
+        let env_block = if std::env::var("SBX_NOENV").is_ok() {
+            null_mut()
+        } else {
+            env.as_ptr() as *mut c_void
+        };
+        let created = if let Some(psec) = psec_env {
+            // PSEC: the OS builds the AppContainer token from the environment, so
+            // this is a plain `CreateProcessW` with an extended startup info.
+            let mut siex: StartupInfoExW = std::mem::zeroed();
+            siex.startup_info = si;
+            siex.startup_info.cb = std::mem::size_of::<StartupInfoExW>() as u32;
+            let mut size = 0usize;
+            unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size) };
+            if size == 0 {
+                let e = unsafe { GetLastError() };
+                close_child_handles(&mut owned, out_write, out_read);
+                return Err(format!("InitializeProcThreadAttributeList: {e}"));
+            }
+            let layout =
+                std::alloc::Layout::from_size_align(size, std::mem::align_of::<usize>()).unwrap();
+            let mem = unsafe { std::alloc::alloc(layout) };
+            if mem.is_null() {
+                close_child_handles(&mut owned, out_write, out_read);
+                return Err("attribute list allocation".into());
+            }
+            let list = mem as *mut c_void;
+            let mut size2 = size;
+            let built = unsafe {
+                InitializeProcThreadAttributeList(list, 1, 0, &mut size2) != 0
+                    && UpdateProcThreadAttribute(
+                        list,
+                        0,
+                        super::psec::ATTR_SECURITY_ENVIRONMENT,
+                        &psec as *const HANDLE as *mut c_void,
+                        std::mem::size_of::<HANDLE>(),
+                        null_mut(),
+                        null_mut(),
+                    ) != 0
+            };
+            if !built {
+                let e = unsafe { GetLastError() };
+                unsafe {
+                    DeleteProcThreadAttributeList(list);
+                    std::alloc::dealloc(mem, layout);
+                }
+                close_child_handles(&mut owned, out_write, out_read);
+                return Err(format!("proc thread attribute: {e}"));
+            }
+            siex.lp_attribute_list = list;
+            let ok = unsafe {
+                CreateProcessW(
+                    app_w.as_ptr(),
+                    cmd.as_mut_ptr(),
+                    null_mut(),
+                    null_mut(),
+                    1,
+                    flags | EXTENDED_STARTUPINFO_PRESENT,
+                    env_block,
+                    cwd_w.as_ptr(),
+                    &mut siex.startup_info,
+                    &mut pi,
+                )
+            };
+            unsafe {
+                DeleteProcThreadAttributeList(list);
+                std::alloc::dealloc(mem, layout);
+            }
+            ok
+        } else {
+            unsafe {
+                CreateProcessAsUserW(
+                    token,
+                    app_w.as_ptr(),
+                    cmd.as_mut_ptr(),
+                    null_mut(),
+                    null_mut(),
+                    1,
+                    flags,
+                    env_block,
+                    cwd_w.as_ptr(),
+                    &mut si,
+                    &mut pi,
+                )
+            }
+        };
+        if created == 0 {
             let e = GetLastError();
             close_child_handles(&mut owned, out_write, out_read);
             return Err(format!("CreateProcessAsUser({app}): {e}"));

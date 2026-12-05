@@ -38,7 +38,7 @@ ICACLS=$CROOT/Windows/System32/icacls.exe
 PUB_UNIX=$CROOT/Users/Public
 
 # The case list lives up here so `--list` works before any profile probing.
-CASES='chain gate early reg ceiling storm kill bigframe ringstorm sbxbogus bypass filecreate regcreate objrules levels joblimits dll win32 win32_loop natex natex_ex natex_bogus natex32 cross64_32 cross32_64 cross32_32 attr32 reg32 console gui desk purge keep cpwnull'
+CASES='chain gate early psec reg ceiling storm kill bigframe ringstorm sbxbogus bypass filecreate regcreate objrules levels joblimits dll win32 win32_loop natex natex_ex natex_bogus natex32 cross64_32 cross32_64 cross32_32 attr32 reg32 console gui desk purge keep cpwnull'
 usage() {
   cat <<EOF
 usage: bash tests/run.sh [case ...]
@@ -204,6 +204,11 @@ run_noearly() { # run with the early module disabled (env can't see shell functi
   ( export SBX_NOEARLY=1; run "$policy" "$@" )
 }
 
+run_psec() { # run under the kernel-enforced backend; keeps stderr for the marker
+  local policy="$1"; shift
+  ( export SBX_BACKEND=psec; run_err "$policy" "$@" )
+}
+
 run_err() { # like run, but keeps stderr: the broker reports its own pid there
   local policy="$1"; shift
   pol "$policy" > "$WORK_UNIX/policy.txt"
@@ -356,6 +361,23 @@ file $dwb\\* allow"
   printf '%s' "$out" | grep -q 'dep=42' && [ -z "$id" ] \
     && ok 'early/noearly: import loaded before the hook even arms, no relay' \
     || bad early/noearly "out=$out id=$id"
+}
+
+case_psec() {
+  # The kernel enforces the file list and builds an AppContainer token from the
+  # environment; the broker keeps the hook and relays. The marker proves the
+  # backend actually ran instead of a silent fallback.
+  local out
+  out=$(cap run_psec 'default pass' C:/Windows/System32/cmd.exe /c echo PSEC-OK; cat "$CASE_OUT")
+  printf '%s' "$out" | grep -q 'backend=psec' && printf '%s' "$out" | grep -q 'PSEC-OK' \
+    && ok 'psec: worker launches under a security environment' \
+    || bad psec "$out"
+
+  out=$(cap run_psec 'file C:\Windows\win.ini deny
+default pass' C:/Windows/System32/cmd.exe /c type 'C:\Windows\win.ini'; cat "$CASE_OUT")
+  printf '%s' "$out" | grep -q 'Access is denied' \
+    && ok 'psec: kernel deny is enforced' \
+    || bad psec "deny: $out"
 }
 
 case_reg() {
