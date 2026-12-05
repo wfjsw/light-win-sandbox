@@ -441,26 +441,6 @@ pub enum Level {
 }
 
 impl Level {
-    /// Stable code for the C API.
-    pub fn code(self) -> u32 {
-        match self {
-            Level::Untrusted => 0,
-            Level::Restricted => 1,
-            Level::Limited => 2,
-            Level::Interactive => 3,
-            Level::None => 4,
-        }
-    }
-    pub fn from_code(code: u32) -> Option<Level> {
-        Some(match code {
-            0 => Level::Untrusted,
-            1 => Level::Restricted,
-            2 => Level::Limited,
-            3 => Level::Interactive,
-            4 => Level::None,
-            _ => return None,
-        })
-    }
     pub fn parse(s: &str) -> Result<Level, String> {
         Ok(match s.to_ascii_lowercase().as_str() {
             "untrusted" => Level::Untrusted,

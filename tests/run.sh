@@ -455,20 +455,17 @@ net localhost allow' "$PROBE/netmain.exe" get localhost; cat "$CASE_OUT"; echo "
 }
 
 case_api() {
-  if [ ! -f "$PROBE/apitest.exe" ]; then
-    printf 'SKIP api: no _probe/apitest.exe (tools/apitest/build.bat)\n'
-    return
-  fi
-  if [ ! -f "$PROBE/sbbroker.dll" ]; then
-    printf 'SKIP api: no _probe/sbbroker.dll (build.sh stages it)\n'
+  local exe=target/release/examples/apitest.exe
+  if [ ! -x "$exe" ]; then
+    printf 'SKIP api: no %s (build.sh builds the example)\n' "$exe"
     return
   fi
   local elev=0 out
   "$WHOAMI" /priv 2>/dev/null | grep -qi SeCreateTokenPrivilege && elev=1
-  cap env SBX_BROKER="$(cygpath -w "$PWD/target/release/sbbroker.exe")" "$PROBE/apitest.exe" "$PROBE_BS\\netmain.exe" "$PROBE_BS" "$elev"
+  cap "$exe" "$PROBE_BS\\netmain.exe" "$PROBE_BS" "$elev"
   out=$(cat "$CASE_OUT")
   printf '%s' "$out" | grep -q 'RESULT PASS' \
-    && ok "api: start/wait/close over the DLL (elevated=$elev)" || bad api "$out"
+    && ok "api: start/wait/close (elevated=$elev)" || bad api "$out"
 }
 
 case_reg() {

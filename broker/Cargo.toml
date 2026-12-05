@@ -13,7 +13,6 @@ path = "src/main.rs"
 [lib]
 name = "sbbroker"
 # The API: apps start isolated children through `sbbroker.dll`.
-crate-type = ["rlib", "cdylib"]
 path = "src/lib.rs"
 
 [dependencies]

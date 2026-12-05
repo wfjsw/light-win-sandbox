@@ -1,9 +1,10 @@
 //! sbbroker as a library — suervisor for the lowbox worker tree.
 //!
-//! A [`Config`] says what to run (image, arguments, cwd, olicy, AppContainer
-//! mode) and [`run`] takes the tree down again when the root worker exits. The
-//! `sbbroker.exe` binary is a thin wrapper around exactly these two items; every
-//! CLI flag maps to one field.
+//! A [`Config`] says what to run (image, arguments, cwd, policy, level, net)
+//! and [`start`] hands back a [`Session`] over the spawned tree; [`run`] is
+//! start plus a wait, for callers that want the blocking shape. The
+//! `sbbroker.exe` binary is a thin wrapper around the same two items; every CLI
+//! flag maps to one field.
 //!
 //! Everything a run owns lives under `%TEMP%\sbx-stage-<pid>` and
 //! `%TEMP%\sbx-work-<pid>`: the stage and work directories are decided by the
@@ -15,14 +16,16 @@
 //! # Example
 //!
 //! ```no_run
-//! use sbbroker::{run, Config};
+//! use sbbroker::{start, Config, NetMode};
 //!
 //! fn main() -> Result<(), sbbroker::Error> {
 //!     let mut config = Config::default();
 //!     config.cwd = r"C:\Windows\System32".to_string();
 //!     config.app = r"C:\Windows\System32\notepad.exe".to_string();
-//!     // Blocks until the root worker exits; the broker's own exit code.
-//!     let code = run(config)?;
+//!     config.net = NetMode::Api;
+//!     let mut session = start(config)?;
+//!     // `None` waits forever; the worker's exit code comes back.
+//!     let code = session.wait(None)?.expect("waited forever");
 //!     assert_eq!(code, 0);
 //!     Ok(())
 //! }
@@ -45,7 +48,8 @@ pub mod gui;
 mod relay;
 mod server;
 mod spawn;
-mod token;
+pub mod token;
+pub use api::Session;
 
 use std::fs;
 use std::fs::File;
@@ -231,10 +235,6 @@ pub struct Config {
     pub dll: Option<PathBuf>,
     /// Policy file; `None` bootstraps `policy.txt` next to the broker once.
     pub policy: Option<PathBuf>,
-    /// Job spec file (`SbxStartW` and `--spec`).
-    pub spec: Option<PathBuf>,
-    /// Control-pipe name the start outcome is written to.
-    pub ctl: Option<String>,
     /// Hook log path; `None` writes `hook.log` in the work directory.
     pub hit_log: Option<String>,
     /// Run the worker through `cmd.exe` under a shell and dump the token.
@@ -282,8 +282,6 @@ impl Default for Config {
             cwd: String::from("C:\\Windows\\System32"),
             dll: None,
             policy: None,
-            spec: None,
-            ctl: None,
             hit_log: None,
             probe: false,
             plain: false,
@@ -369,11 +367,6 @@ fn parse_argv(argv: &[String]) -> Result<Config, Error> {
     let mut cwd = String::from("C:\\Windows\\System32");
     let mut dll = None;
     let mut policy = None;
-    let mut spec = None;
-    let mut ctl = None;
-    let mut cwd_set = false;
-    let mut level_set = false;
-    let mut net_set = std::env::var_os("SBX_NET").is_some();
     let mut hit_log = None;
     let mut probe = false;
     let mut plain = false;
@@ -425,34 +418,19 @@ fn parse_argv(argv: &[String]) -> Result<Config, Error> {
         match arg.as_str() {
             "--" => after_dash = true,
             "--dll" => dll = Some(PathBuf::from(value(argv, &mut i, "--dll")?)),
-            "--cwd" => {
-                cwd = value(argv, &mut i, "--cwd")?.clone();
-                cwd_set = true;
-            }
+            "--cwd" => cwd = value(argv, &mut i, "--cwd")?.clone(),
             "--policy" => policy = Some(PathBuf::from(value(argv, &mut i, "--policy")?)),
-            "--spec" => spec = Some(PathBuf::from(value(argv, &mut i, "--spec")?)),
-            "--ctl" => ctl = Some(value(argv, &mut i, "--ctl")?.clone()),
             "--hit-log" => hit_log = Some(value(argv, &mut i, "--hit-log")?.clone()),
             "--keep" => keep = true,
             "--probe" => probe = true,
             "--plain" => {
                 plain = true;
                 level = token::Level::None;
-                level_set = true;
             }
-            "--level" => {
-                level = token::Level::parse(value(argv, &mut i, "--level")?)?;
-                level_set = true;
-            }
+            "--level" => level = token::Level::parse(value(argv, &mut i, "--level")?)?,
             "--backend" => backend = Backend::parse(value(argv, &mut i, "--backend")?)?,
-            "--net" => {
-                net = NetMode::Both;
-                net_set = true;
-            }
-            "--net-mode" => {
-                net = NetMode::parse(value(argv, &mut i, "--net-mode")?)?;
-                net_set = true;
-            }
+            "--net" => net = NetMode::Both,
+            "--net-mode" => net = NetMode::parse(value(argv, &mut i, "--net-mode")?)?,
             "--nojob" => no_job = true,
             "--job-procs" => job_procs = value(argv, &mut i, "--job-procs")?.parse().map_err(|_| "bad --job-procs")?,
             "--job-mem" => job_mem_mb = value(argv, &mut i, "--job-mem")?.parse().map_err(|_| "bad --job-mem")?,
@@ -476,38 +454,12 @@ fn parse_argv(argv: &[String]) -> Result<Config, Error> {
         i += 1;
     }
 
-    if let Some(path) = &spec {
-        let base = path.parent().unwrap_or(std::path::Path::new("."));
-        let text = std::fs::read_to_string(path).map_err(|e| format!("spec {path:?}: {e}"))?;
-        for line in text.lines() {
-            let Some((key, value)) = line.split_once('=') else { continue };
-            let value = value.trim();
-            match key.trim() {
-                "app" if app.is_none() => app = Some(value.to_string()),
-                "args" if app.is_none() => {
-                    app_args = value.split(' ').filter(|s| !s.is_empty()).map(str::to_string).collect()
-                }
-                "cwd" if !cwd_set && !value.is_empty() => cwd = value.to_string(),
-                "level" if !level_set && !value.is_empty() => level = token::Level::parse(value)?,
-                "net" if !net_set && !value.is_empty() => net = NetMode::parse(value)?,
-                "policy" if policy.is_none() && !value.is_empty() => {
-                    let p = std::path::Path::new(value);
-                    policy = Some(if p.is_absolute() { p.to_path_buf() } else { base.join(p) });
-                }
-                "keep" => keep = true,
-                _ => {}
-            }
-        }
-    }
-
     Ok(Config {
         app: app.ok_or("missing app")?,
         app_args,
         cwd,
         dll,
         policy,
-        spec,
-        ctl,
         hit_log,
         probe,
         plain,
@@ -583,51 +535,16 @@ fn cmdline_for(app: &str, args: &[String]) -> String {
     out
 }
 
-/// Run one broker session and block until the root worker is gone.
-///
-/// Returns the broker.s exit code (`0`). The stage and work directories are purged on
-/// the error path as well unless [`Config::keep`] is set.
-/// Worker pid for the control pipe (0 until a child exists).
-static CTL_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Public entry. The control pipe (when asked) reports `OK <pid>` or `ERR <code>
-/// <text>` for `SbxStartW`; the CLI simply ignores it.
-pub fn run(config: Config) -> Result<i32, Error> {
-    let ctl = config.ctl.clone();
-    let outcome = run_inner(config);
-    if let Some(name) = ctl {
-        let line = match &outcome {
-            Ok(_) => format!("OK {}", CTL_PID.load(std::sync::atomic::Ordering::SeqCst)),
-            Err(e) => format!("ERR 1 {e}"),
-        };
-        report_ctl(&name, &line);
-    }
-    outcome
-}
-
-fn report_ctl(name: &str, line: &str) {
-    let path: Vec<u16> = format!("\\\\.\\pipe\\{name}").encode_utf16().chain(std::iter::once(0)).collect();
-    let h = unsafe {
-        CreateFileW(path.as_ptr(), 0x4000_0000, 0, std::ptr::null_mut(), 3, 0, std::ptr::null_mut())
-    };
-    if h.is_null() || h as isize == -1 {
-        return;
-    }
-    let mut wrote = 0u32;
-    // UTF-16LE: the API client reads the pipe as WCHAR.
-    let mut text: Vec<u16> = line.encode_utf16().collect();
-    text.push(b'\n' as u16);
-    unsafe { WriteFile(h, text.as_ptr() as *const std::ffi::c_void, (text.len() * 2) as u32, &mut wrote, std::ptr::null_mut()) };
-    unsafe { CloseHandle(h) };
-}
-
-fn run_inner(config: Config) -> Result<i32, Error> {
-    KEEP_DIRS.store(false, Ordering::SeqCst);
-    // The statics outlive one call; a second `run` in the same process must not
+/// Starts a run and returns once the root worker is spawned and every gate
+/// (policy, WFP) passed. The tree lives until the [`Session`] is dropped (or
+/// [`Session::wait`] saw it exit); an `Err` purges the run's directories.
+pub fn start(config: Config) -> Result<Session, Error> {
+    KEEP_DIRS.store(config.keep, Ordering::SeqCst);
+    // The statics outlive one call; a second run in the same process must not
     // inherit — and then purge — the directories the first one recorded.
     PURGE_DIRS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    match run_body(&config) {
-        Ok(()) => Ok(0),
+    match start_body(config) {
+        Ok(s) => Ok(s),
         Err(e) => {
             if !KEEP_DIRS.load(Ordering::SeqCst) {
                 for d in PURGE_DIRS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -639,9 +556,31 @@ fn run_inner(config: Config) -> Result<i32, Error> {
     }
 }
 
-fn run_body(config: &Config) -> Result<(), Error> {
+/// [`start`] plus a wait for the root worker; the broker's own exit code (`0`).
+pub fn run(config: Config) -> Result<i32, Error> {
+    start(config)?.wait(None)?;
+    Ok(0)
+}
+
+impl Drop for Shared {
+    /// The session closed `root` first; closing the job last kills whatever
+    /// still runs (`KILL_ON_JOB_CLOSE`), then the token goes.
+    fn drop(&mut self) {
+        unsafe {
+            if !self.job.is_null() {
+                let _ = GetExitCodeProcess(self.job, std::ptr::null_mut());
+                CloseHandle(self.job);
+            }
+            if !self.token.is_null() {
+                CloseHandle(self.token);
+            }
+        }
+    }
+}
+
+fn start_body(config: Config) -> Result<api::Session, Error> {
     let t_start = std::time::Instant::now();
-    let args = config;
+    let args = &config;
     macro_rules! stage { ($n:expr) => { if std::env::var("SBX_PROXY_AT").map(|v| v == $n).unwrap_or(false) { if let Some(w) = gui::create_proxy() { eprintln!("[bisect] stage {} ok {w:p}", $n); unsafe { gui::destroy_proxy(w) }; } else { eprintln!("[bisect] stage {} failed", $n); } } }; }
     stage!("1");
     let exe_dir = std::env::current_exe()
@@ -954,108 +893,11 @@ fn run_body(config: &Config) -> Result<(), Error> {
             )
         }),
     };
-    // The root worker is the lease, not the job: the job object never signals
-    // while the broker itself is a member of it, so waiting on it hung forever.
-    unsafe {
-        { let mut cc = 0u32; eprintln!("[main] wait-on={:p} ok={}", root, GetExitCodeProcess(root, &mut cc)); }
-        if shared.clip || shared.proxy_on {
-            // Clipboard relay, user side: this thread lives on `Default`, the
-            // worker-side thread on the private desktop, and the station clipboard
-            // is per desktop, so both halves have to exist. A single slot each way
-            // plus value dedupe is enough; the clip's own pace is seconds.
-            let mut last = String::new();
-            if gui::trace_on() { eprintln!("[gui] loop enter proxy_on={} mirror={}", shared.proxy_on, mirror.is_some()); }
-            let mut n = 0u32;
-            loop {
-                n += 1;
-                // Wait on the worker *and* on the message queue. Waiting only on
-                // the process meant messages were drained once per timeout, so a
-                // drag arrived in 60 ms bursts; now a message returns immediately.
-                let w = unsafe {
-                    MsgWaitForMultipleObjects(1, &root, 0, 60, QS_ALLINPUT)
-                };
-                if gui::trace_on() { eprintln!("[gui] it={n} wait={w}"); }
-                if w == WAIT_OBJECT_0 {
-                    break;
-                }
-                if w == WAIT_OBJECT_0 + 1 {
-                    if shared.proxy_on { crate::gui::pump(); }
-                }
-                if let Some(t) = shared.clip_from_worker.lock().unwrap().take() {
-                    if t != last && crate::gui::clip_set(&t) {
-                        shared.log(&format!("[gui] clip worker->user {} bytes", t.len()));
-                        last = t;
-                    }
-                }
-                if std::env::var("SBX_NOMIRROR").is_err() {
-                    match mirror.as_mut() {
-                        Some(m) => { let _ = m.tick(); }
-                        None => { if gui::trace_on() { eprintln!("[gui] no mirror"); } }
-                    }
-                }
-                if shared.proxy_on && std::env::var("SBX_NOPUMP").is_err() { crate::gui::pump(); }
-                if std::env::var("SBX_NOCLIPREAD").is_err() {
-                    if let Some(t) = crate::gui::clip_text() {
-                        if shared.clip && t != last {
-                            *shared.clip_to_worker.lock().unwrap() = Some(t.clone());
-                            shared.log(&format!("[gui] clip user->worker {} bytes", t.len()));
-                            last = t;
-                        }
-                    }
-                }
-            }
-            shared.clip_run.store(false, Ordering::SeqCst);
-        } else {
-            WaitForSingleObject(root, INFINITE);
-        }
-        if shared.defer_wait {
-            let (wait, code) = spawn::wait_exit(root, 1500);
-            eprintln!("[main] worker wait={wait} exit=0x{code:08x}");
-            spawn::drain_stdout(1500);
-        }
-        CloseHandle(root);
-    }
-    // Hand the user's desktop back first: a run that died holding the switch
-    // would otherwise leave them on a screen with no taskbar.
-    unsafe {
-        if let Some(back) = shared.switch_back.lock().unwrap().take() {
-            // A killed run can leave the session on a desktop that no longer
-            // exists; switching there then fails and the screen stays dead, so
-            // fall back to `Default` by name.
-            if gui::switch_to(back).is_err() {
-                if let Some(def) = gui::open_by_name("Default") {
-                    let _ = gui::switch_to(def);
-                    CloseHandle(def);
-                }
-            }
-            CloseHandle(back);
-        }
-        gui::close(shared.desktop.lock().unwrap().unwrap_or(std::ptr::null_mut()));
-    }
-    let proxy = shared.proxy_win.load(Ordering::SeqCst) as *mut std::ffi::c_void;
-    if !proxy.is_null() {
-        shared.log(&format!("[gui] proxy frames={}", crate::gui::FRAMES.load(Ordering::SeqCst)));
-        unsafe { crate::gui::destroy_proxy(proxy) };
-    }
-    shared.log("root worker gone, broker exit");
-    // Nothing of ours stays behind unless the caller asked for it: the stage and
-    // the log dir are per-pid temp dirs and nothing else is written.
-    if !args.keep {
-        if let Some(dir) = staged.parent() {
-            if let Err(e) = fs::remove_dir_all(dir) {
-                eprintln!("[main] purge stage {dir:?}: {e}");
-            }
-        }
-        if let Err(e) = fs::remove_dir_all(&work_root) {
-            eprintln!("[main] purge work {work_root:?}: {e}");
-        }
-    }
-    unsafe {
-        let _ = GetExitCodeProcess(shared.job, std::ptr::null_mut());
-        CloseHandle(shared.job);
-        CloseHandle(shared.token);
-    }
-    Ok(())
+    let staged_dir = std::path::Path::new(&staged)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+    Ok(api::Session::new(root, shared, mirror, args.keep, staged_dir, work_root))
 }
 
 /// Wide copy for the NT-struct builders in `objects`.
@@ -1093,7 +935,6 @@ fn spawn_worker(shared: &Arc<Shared>, app: &str, cmdline: &str, cwd: &str) -> Re
         psec_env.as_ref().map(|e| e.0),
     )?;
     eprintln!("[main] spawned pid={}", spawned.pid);
-    CTL_PID.store(spawned.pid, std::sync::atomic::Ordering::SeqCst);
 
     // The broker's own lease on the worker: the session keeps the original and
     // closes it with its own teardown, and waiting on a value somebody else closed
