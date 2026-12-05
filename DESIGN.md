@@ -718,26 +718,34 @@ Two more were considered and are deliberately **not** `--backend` values:
   `FWPM_LAYER_ALE_AUTH_CONNECT`). `ALE_PACKAGE_ID` is exact but needs a package SID
   the restricted token lacks; `ALE_APP_ID` is one image path and misses children.
   `ALE_USER_ID` is **not** user-SID equality but an access check against a security
-  descriptor, so a constant SD testing a SID every worker carries (e.g. `RESTRICTED`)
-  is a cheap discriminator that needs no LowBox; a per-run SID would need
-  `NtCreateToken` or a package SID. It needs admin, a dynamic session owned by the
-  broker so teardown survives a crash, and DNS is the hard part. Not needed while the
-  socket hook carries `--net` (§7.6).
+  descriptor, and on a restricted token both halves (normal and restricting) must
+  pass, so restricting SIDs only narrow: a constant SD either withholds the normal
+  half (matches nothing) or grants it (matches the user's own processes too). The tag
+  has to be a SID in the token's *normal* half that other processes lack, which needs
+  `NtCreateToken` (or a package SID). It needs a dynamic session owned by the broker
+  so teardown survives a crash, and DNS is the hard part. Not needed while the socket
+  hook carries `--net` (§7.6).
 
-  How a per-run block would actually be built, if wanted: `NtCreateToken` with a
-  fresh `AllocateLocallyUniqueId` authentication id, `TokenPrimary`, a synthetic
-  `S-1-5-21-…` user SID as User and Owner, the real user SID as `PrimaryGroup` and
-  in `Groups` (with Everyone/AU/INTERACTIVE/Users/RESTRICTED, so stock ACLs keep
-  working), all privileges disabled, and a default DACL granting the real user and
-  the synthetic SID; then `CreateRestrictedToken` over it plus the usual integrity
-  write. The filter is a block on the ALE connect layers with one `ALE_USER_ID`
-  condition: a self-relative SD whose DACL grants the synthetic SID
-  `FWP_ACTRL_MATCH_FILTER`. The engine runs an access check there, not SID
-  equality, and a true condition only lets the action arbitrate. Costs: no profile
-  (`HKCU` becomes a volatile `\Registry\User\<SID>`, `LookupAccountSid` and
-  `GetUserName` stay empty, network auth as that user is unreliable),
-  `SeCreateTokenPrivilege` on top of the debugger's, and the filters must exist
-  before the worker runs and die with the dynamic session.
+  How a per-run block would actually be built, if wanted: keep the real user as
+  User/Owner and mint a per-run `S-1-5-21-…` **group** SID, enabled in `TOKEN_GROUPS`
+  (`SE_GROUP_ENABLED | SE_GROUP_MANDATORY`); `TokenPrimary`, a fresh
+  `AllocateLocallyUniqueId` authentication id, all privileges disabled, a default
+  DACL granting the real user. The User being unchanged keeps `HKCU`, the profile and
+  the identity APIs intact; only the group is unknown to LSA. If the deny-by-default
+  half is kept, `CreateRestrictedToken` must also carry that SID in its restrict list,
+  because the SD has to pass both halves; build the SID by copying it into a buffer,
+  since the convert-from-string path is rejected there on this build (`token.rs`). The filter is a block on the ALE connect
+  layers with one `ALE_USER_ID` condition: a self-relative SD whose DACL grants the
+  group `FWP_ACTRL_MATCH_FILTER`; the engine runs an access check, not SID equality,
+  and a true condition only lets the action arbitrate.
+
+  Privilege gate: `SeCreateTokenPrivilege` is held by SYSTEM, not by an elevated
+  administrator, so `NtCreateToken` from the broker answers
+  `STATUS_PRIVILEGE_NOT_HELD` until it duplicates a SYSTEM token with its
+  `SeDebugPrivilege`, impersonates it on the calling thread, creates the token and
+  reverts. No reachable SYSTEM token is a hard failure — the axis fails closed. The
+  SID must not collide, and both the token and the filters are per run (the filters
+  die with the dynamic session).
 
 ### 7.6 Network gating (`--net`)
 
