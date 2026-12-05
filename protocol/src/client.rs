@@ -25,6 +25,8 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// calls the real API from then on: a dead supervisor must degrade the sandbox
 /// to "the lowbox token decides", not hang the worker.
 static DEAD: AtomicBool = AtomicBool::new(false);
+/// Set from the init block: the socket stubs are armed (`--net`).
+static NET: AtomicBool = AtomicBool::new(false);
 static BROKER: AtomicUsize = AtomicUsize::new(0);
 static STD: [AtomicUsize; 3] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
 
@@ -69,6 +71,12 @@ pub fn connected() -> bool {
     CHANNEL.get().is_some() && !DEAD.load(Ordering::SeqCst)
 }
 
+/// Socket gating is armed. A dead broker falls back to the real API, like the
+/// file stubs.
+pub fn net_gated() -> bool {
+    NET.load(Ordering::Relaxed) && !DEAD.load(Ordering::Relaxed)
+}
+
 /// Latched once a round trip failed with `BROKER_DEAD` (or a frame the channel
 /// cannot carry). This is the *only* place the latch is set, and `dead()` is the
 /// hook-in point: the hook's `note_dead` reads it right after a failed call and
@@ -93,6 +101,8 @@ fn short_fail<T>(r: Result<T, String>) -> Result<T, String> {
 pub fn attach(init: *const InitBlock) -> Result<(), String> {
     let raw = init as *mut InitBlock;
     let init = unsafe { &*init };
+    NET.store(init.flags & crate::transport::INIT_NET != 0, Ordering::Relaxed);
+    dbg(&format!("flags={:x} net={}", init.flags, net_gated()), Kind::Hello);
     let mut size = crate::transport::SIZE;
     let mut base: *mut c_void = std::ptr::null_mut();
     let status = unsafe {
@@ -280,6 +290,15 @@ pub fn probe_handle(raw: u64) -> Result<crate::HandleProbeRep, String> {
         w.u64(raw);
     })?;
     crate::HandleProbeRep::decode(&reply.payload).ok_or_else(|| "short PROBE reply".to_string())
+}
+
+/// Ask for a network verdict. `Err` means the channel is unusable; the caller
+/// then decides fail-closed.
+pub fn net(kind: u32, value: &str, port: u16) -> Result<crate::NetRep, String> {
+    let reply = call(Kind::Net, |w| {
+        w.u32(kind).u32(port as u32).str(value);
+    })?;
+    crate::NetRep::decode(&reply.payload).ok_or_else(|| "short NET reply".to_string())
 }
 
 pub fn open_object(req: &crate::ObjectOpenReq) -> Result<crate::ObjectOpenRep, String> {

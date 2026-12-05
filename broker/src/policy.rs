@@ -123,6 +123,10 @@ impl Policy {
         }
     }
 
+    pub fn decide_net(&self, kind: u32, value: &str, port: u16) -> (Action, u16) {
+        self.rules.decide_net(kind, value, port)
+    }
+
     pub fn can_spawn(&self) -> bool {
         self.live < self.rules.max_workers
     }

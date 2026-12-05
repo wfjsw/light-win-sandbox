@@ -68,6 +68,9 @@ pub const ARMED_AT: usize = 0x38;
 const WAIT_OBJECT_0: u32 = 0;
 /// Spins before a blocking wait (`recv_timeout`). Tuned by the perfbench probe.
 const SPIN: u32 = 2500;
+/// Poll period for the shared wake event (see `recv_timeout`).
+const WAKE_MS: u32 = 2;
+const DEAD_EVERY: u32 = 50;
 const INFINITE: u32 = 0xFFFF_FFFF;
 
 #[link(name = "kernel32")]
@@ -233,6 +236,7 @@ impl Endpoint {
         // (measured), so a short spin comes first and the event only covers the
         // idle case. `peer_dead` is itself a wait, hence out of the spin.
         let mut spins = 0u32;
+        let mut waits = 0u32;
         loop {
             if self.try_recv(out)? {
                 return Ok(());
@@ -243,7 +247,12 @@ impl Endpoint {
                 continue;
             }
             spins = 0;
-            if self.peer_dead() {
+            // Two waiters (this client and the early module) share `ev_in`, so a
+            // wake can be taken by the other one. Short waits keep a stolen wake
+            // at a few ms instead of the tens of ms a long block would cost; the
+            // dead peer is only polled every `DEAD_EVERY` waits (it is a wait).
+            waits += 1;
+            if waits % DEAD_EVERY == 0 && self.peer_dead() {
                 // One last drain: the peer may have died right after publishing.
                 if self.try_recv(out)? {
                     return Ok(());
@@ -254,7 +263,7 @@ impl Endpoint {
                 return Err("timeout".to_string());
             }
             if self.ev_in != 0 {
-                unsafe { WaitForSingleObject(self.ev_in as *mut c_void, 100) };
+                unsafe { WaitForSingleObject(self.ev_in as *mut c_void, WAKE_MS) };
             } else {
                 unsafe { SwitchToThread() };
             }
@@ -370,6 +379,8 @@ pub struct InitBlock {
 
 /// `InitBlock::flags` bit 0 — see above.
 pub const INIT_INLINE_BOOT: u64 = 1;
+/// Gate `ws2_32`/`dnsapi` through the broker (`--net`).
+pub const INIT_NET: u64 = 2;
 
 pub const INIT_FIXED: usize = std::mem::size_of::<InitBlock>();
 pub const INFINITE_WAIT: u32 = INFINITE;

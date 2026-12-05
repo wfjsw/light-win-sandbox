@@ -206,15 +206,17 @@ static int broker_dead(EARLY_CTL *c)
  * wake then costs one poll, not the whole 20 s deadline. */
 static int wait_reply(EARLY_CTL *c)
 {
-    for (int i = 0; i < 200; i++) {
+    /* 1 ms per wait: the event is shared with the hook client, so a stolen wake
+     * must cost little. The dead peer is checked every 50 waits (it is a wait). */
+    for (int i = 0; i < 20000; i++) {
         LARGE_INTEGER_ to;
-        to.QuadPart = -1000000; /* 100 ms */
+        to.QuadPart = -10000; /* 1 ms */
         NTSTATUS w = NtWaitForSingleObject((HANDLE)(ULONG_PTR)c->ev_in, 0, &to);
         if (w == STATUS_SUCCESS)
             return 1;
         if (w != STATUS_TIMEOUT)
             break;
-        if (broker_dead(c)) {
+        if ((i % 50) == 0 && broker_dead(c)) {
             note_dead_once(c);
             return 2;
         }

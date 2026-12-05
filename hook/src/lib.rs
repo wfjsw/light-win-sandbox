@@ -12,6 +12,7 @@ mod ipc;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::OnceLock;
+use std::sync::Mutex;
 
 type HANDLE = *mut c_void;
 type NtStatus = i32;
@@ -384,6 +385,7 @@ pub extern "system" fn DllMain(_module: HANDLE, reason: u32, _reserved: *mut c_v
             if !BOOTED.swap(true, Ordering::SeqCst) {
                 bootstrap();
             }
+            tel("dllmain boot done");
         } else if planted != 0 && !noboot && !BOOTED.swap(true, Ordering::SeqCst) {
             // The broker cleared the inline bit: a child built by hand out of
             // `NtCreateSection` + `NtCreateProcessEx`. There the loader lock is not
@@ -524,6 +526,8 @@ static INIT_BLOCK: AtomicUsize = AtomicUsize::new(0);
 pub extern "system" fn SbxInit(block: *const protocol::transport::InitBlock) -> u32 {
     tel("sbxinit");
     INIT_BLOCK.store(block as usize, Ordering::SeqCst);
+    // The broker's argument is the authoritative block (the payload only carries
+    // native children to it), so the flags are read from here.
     // A relayed child gets this thread while its loader is still initialising
     // (`Peb.Ldr` is still null), and neither LoadLibrary nor the detour
     // transaction survives that: the child dies with STATUS_DLL_INIT_FAILED.
@@ -584,17 +588,20 @@ fn bootstrap() {
     // `armed` line still comes after the detours, so the ordering rule below
     // ("nothing may be logged before ARMED") holds — an open is not a logged line.
     log_open_once();
+    tel(&format!("net gate={} flags=0x{:x}", protocol::client::net_gated(), unsafe { (*(block as *const protocol::transport::InitBlock)).flags }));
     // Give the early module the same trace handle. After arming it owns the six
     // file stubs, so a dead broker there would otherwise pass through silently.
     unsafe {
         let init = &*(block as *const protocol::transport::InitBlock);
         let lh = LOG_HANDLE.load(Ordering::SeqCst);
         if init.early != 0 {
-            let set: unsafe extern "system" fn(HANDLE) = std::mem::transmute(init.early);
+            // `early` is u64 in the block; a 32-bit function pointer is not.
+            let set: unsafe extern "system" fn(HANDLE) = std::mem::transmute(init.early as usize);
             set(lh as HANDLE);
         }
     }
     unsafe { watch_crashes() };
+    tel("watch done");
     // Diagnostics: connect and handshake but skip the Detours transaction.
     if std::env::var("SBX_NOINSTALL").is_err() && std::env::var_os("SBX_NOINSTALL").is_none() {
         if let Err(e) = install() {
@@ -675,6 +682,446 @@ unsafe fn enlist_threads() -> Vec<HANDLE> {
     out
 }
 
+#[link(name = "ws2_32")]
+extern "system" {
+    fn WSASetLastError(code: i32);
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetTickCount64() -> u64;
+    fn LoadLibraryW(path: *const u16) -> *mut c_void;
+}
+
+
+// ------------------------------------------------------------- network hooks
+//
+// The broker decides every outbound target and name lookup. A restricted token
+// carries no package SID for the kernel to filter on, so the decision point is
+// here, like the file stubs: a denied call never reaches the stack. Every stub
+// is a passthrough until `INIT_NET` arms it; a dead broker denies.
+
+const WSAECONNREFUSED: i32 = 10061;
+const EAI_NONAME: i32 = 11001;
+const EAI_AGAIN: i32 = 11002;
+const DNS_ERROR_RCODE_NAME_ERROR: i32 = 9003;
+const DNS_ERROR_RCODE_SERVER_FAILURE: i32 = 9002;
+const NAME_TTL_MS: u64 = 60_000;
+const NAME_MAX: usize = 256;
+
+static ORIG_CONNECT: AtomicUsize = AtomicUsize::new(0);
+static ORIG_WSA_CONNECT: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SENDTO: AtomicUsize = AtomicUsize::new(0);
+static ORIG_WSA_SENDTO: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GAI: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GAIW: AtomicUsize = AtomicUsize::new(0);
+static ORIG_DNS_W: AtomicUsize = AtomicUsize::new(0);
+static ORIG_DNS_A: AtomicUsize = AtomicUsize::new(0);
+static ORIG_DNS_UTF8: AtomicUsize = AtomicUsize::new(0);
+
+/// Addresses the broker allowed for a name, with the rule's port (0 = any).
+static NAMES: Mutex<Vec<(String, u16, u64)>> = Mutex::new(Vec::new());
+
+fn net_gate() -> bool {
+    protocol::client::net_gated()
+}
+
+fn deny_connect() -> i32 {
+    unsafe { WSASetLastError(WSAECONNREFUSED) };
+    -1
+}
+
+fn loopback(v6: bool, ip: &str) -> bool {
+    if v6 { ip == "::1" } else { ip.starts_with("127.") }
+}
+
+/// Sockaddr -> (is_v6, canonical text, port). Only the two INET families.
+unsafe fn sock_target(sa: *const u8, len: i32) -> Option<(bool, String, u16)> {
+    if sa.is_null() || len < 8 {
+        return None;
+    }
+    let family = (sa as *const u16).read_unaligned();
+    let port = u16::from_be((sa as *const u16).add(1).read_unaligned());
+    match family as i32 {
+        2 => {
+            let mut a = [0u8; 4];
+            std::ptr::copy_nonoverlapping(sa.add(4), a.as_mut_ptr(), 4);
+            Some((false, std::net::Ipv4Addr::from(a).to_string(), port))
+        }
+        23 if len >= 28 => {
+            let mut a = [0u8; 16];
+            std::ptr::copy_nonoverlapping(sa.add(8), a.as_mut_ptr(), 16);
+            Some((true, std::net::Ipv6Addr::from(a).to_string(), port))
+        }
+        _ => None,
+    }
+}
+
+fn cached(ip: &str, port: u16) -> bool {
+    let now = unsafe { GetTickCount64() };
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    names.retain(|(_, _, until)| *until > now);
+    names.iter().any(|(addr, rule_port, _)| addr == ip && (*rule_port == 0 || *rule_port == port))
+}
+
+fn remember(ip: &str, port: u16) {
+    let now = unsafe { GetTickCount64() };
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if names.len() >= NAME_MAX {
+        names.remove(0);
+    }
+    names.push((ip.to_string(), port, now + NAME_TTL_MS));
+}
+
+unsafe fn wstr(p: *const u16) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    let n = (0..).take_while(|i| *p.add(*i) != 0).count();
+    Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)))
+}
+
+unsafe fn cstr(p: *const u8) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    let n = (0..).take_while(|i| *p.add(*i) != 0).count();
+    Some(String::from_utf8_lossy(std::slice::from_raw_parts(p, n)).into_owned())
+}
+
+unsafe fn service_port(p: *const u16) -> u16 {
+    wstr(p).and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
+unsafe fn service_port_a(p: *const u8) -> u16 {
+    cstr(p).and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
+/// `Some((allow, rule_port))`; `None` = the broker could not answer (deny).
+fn decide(kind: u32, value: &str, port: u16) -> Option<(bool, u16)> {
+    protocol::client::net(kind, value, port)
+        .ok()
+        .map(|r| (r.action == protocol::ACT_ALLOW, r.port as u16))
+}
+
+fn allow_target(v6: bool, ip: &str, port: u16) -> bool {
+    if loopback(v6, ip) || cached(ip, port) {
+        return true;
+    }
+    match decide(protocol::OPEN_NET_ADDR, ip, port) {
+        Some((true, rule_port)) => {
+            remember(ip, rule_port);
+            true
+        }
+        _ => false,
+    }
+}
+
+#[repr(C)]
+struct AddrInfo {
+    flags: i32,
+    family: i32,
+    socktype: i32,
+    protocol: i32,
+    addrlen: usize,
+    canon: *mut c_void,
+    addr: *const u8,
+    next: *mut AddrInfo,
+}
+
+unsafe fn remember_addrs(mut p: *mut AddrInfo, rule_port: u16) {
+    let mut n = 0;
+    while !p.is_null() && n < 64 {
+        if !(*p).addr.is_null() {
+            if let Some((_, ip, _)) = sock_target((*p).addr, (*p).addrlen as i32) {
+                remember(&ip, rule_port);
+            }
+        }
+        p = (*p).next;
+        n += 1;
+    }
+}
+
+/// `DNS_RECORD` head: the union with the address data sits behind the header.
+const DNS_TYPE_OFF: usize = if cfg!(target_pointer_width = "64") { 16 } else { 8 };
+const DNS_DATA_OFF: usize = if cfg!(target_pointer_width = "64") { 32 } else { 24 };
+
+unsafe fn remember_dns(mut p: *mut u8, rule_port: u16) {
+    let mut n = 0;
+    while !p.is_null() && n < 64 {
+        let next = p.cast::<*mut u8>().read_unaligned();
+        let rtype = p.add(DNS_TYPE_OFF).cast::<u16>().read_unaligned();
+        match rtype {
+            1 => {
+                let a = std::slice::from_raw_parts(p.add(DNS_DATA_OFF), 4);
+                remember(&std::net::Ipv4Addr::new(a[0], a[1], a[2], a[3]).to_string(), rule_port);
+            }
+            28 => {
+                let a: [u8; 16] = std::slice::from_raw_parts(p.add(DNS_DATA_OFF), 16).try_into().unwrap();
+                remember(&std::net::Ipv6Addr::from(a).to_string(), rule_port);
+            }
+            _ => {}
+        }
+        p = next;
+        n += 1;
+    }
+}
+
+unsafe extern "system" fn stub_connect(s: usize, name: *const u8, namelen: i32) -> i32 {
+    let orig: unsafe extern "system" fn(usize, *const u8, i32) -> i32 =
+        std::mem::transmute(ORIG_CONNECT.load(Ordering::SeqCst));
+    let Some((v6, ip, port)) = sock_target(name, namelen) else {
+        return orig(s, name, namelen);
+    };
+    if !net_gate() || !enter() {
+        return orig(s, name, namelen);
+    }
+    let ok = allow_target(v6, &ip, port);
+    leave();
+    if ok { orig(s, name, namelen) } else { deny_connect() }
+}
+
+unsafe extern "system" fn stub_wsa_connect(
+    s: usize,
+    name: *const u8,
+    namelen: i32,
+    caller: *mut c_void,
+    calldata: *mut c_void,
+) -> i32 {
+    let orig: unsafe extern "system" fn(usize, *const u8, i32, *mut c_void, *mut c_void) -> i32 =
+        std::mem::transmute(ORIG_WSA_CONNECT.load(Ordering::SeqCst));
+    let Some((v6, ip, port)) = sock_target(name, namelen) else {
+        return orig(s, name, namelen, caller, calldata);
+    };
+    if !net_gate() || !enter() {
+        return orig(s, name, namelen, caller, calldata);
+    }
+    let ok = allow_target(v6, &ip, port);
+    leave();
+    if ok { orig(s, name, namelen, caller, calldata) } else { deny_connect() }
+}
+
+unsafe extern "system" fn stub_sendto(
+    s: usize,
+    buf: *const u8,
+    len: i32,
+    flags: i32,
+    to: *const u8,
+    tolen: i32,
+) -> i32 {
+    let orig: unsafe extern "system" fn(usize, *const u8, i32, i32, *const u8, i32) -> i32 =
+        std::mem::transmute(ORIG_SENDTO.load(Ordering::SeqCst));
+    let Some((v6, ip, port)) = sock_target(to, tolen) else {
+        return orig(s, buf, len, flags, to, tolen);
+    };
+    if !net_gate() || !enter() {
+        return orig(s, buf, len, flags, to, tolen);
+    }
+    let ok = allow_target(v6, &ip, port);
+    leave();
+    if ok { orig(s, buf, len, flags, to, tolen) } else { deny_connect() }
+}
+
+unsafe extern "system" fn stub_wsa_sendto(
+    s: usize,
+    bufs: *const c_void,
+    count: u32,
+    sent: *mut u32,
+    flags: u32,
+    to: *const u8,
+    tolen: i32,
+    ov: *mut c_void,
+    comp: *mut c_void,
+) -> i32 {
+    let orig: unsafe extern "system" fn(
+        usize, *const c_void, u32, *mut u32, u32, *const u8, i32, *mut c_void, *mut c_void,
+    ) -> i32 = std::mem::transmute(ORIG_WSA_SENDTO.load(Ordering::SeqCst));
+    let Some((v6, ip, port)) = sock_target(to, tolen) else {
+        return orig(s, bufs, count, sent, flags, to, tolen, ov, comp);
+    };
+    if !net_gate() || !enter() {
+        return orig(s, bufs, count, sent, flags, to, tolen, ov, comp);
+    }
+    let ok = allow_target(v6, &ip, port);
+    leave();
+    if ok { orig(s, bufs, count, sent, flags, to, tolen, ov, comp) } else { deny_connect() }
+}
+
+/// One name lookup verdict; `Err` carries the code the caller returns.
+unsafe fn name_verdict(host: &str, port: u16) -> Result<(bool, u16), i32> {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok((true, 0));
+    }
+    match decide(protocol::OPEN_NET_NAME, host, port) {
+        Some(v) => Ok(v),
+        None => Err(EAI_AGAIN),
+    }
+}
+
+unsafe extern "system" fn stub_gai_w(
+    node: *const u16,
+    service: *const u16,
+    hints: *const c_void,
+    out: *mut *mut AddrInfo,
+) -> i32 {
+    let orig: unsafe extern "system" fn(*const u16, *const u16, *const c_void, *mut *mut AddrInfo) -> i32 =
+        std::mem::transmute(ORIG_GAIW.load(Ordering::SeqCst));
+    let Some(host) = wstr(node) else {
+        return orig(node, service, hints, out);
+    };
+    if !net_gate() || !enter() {
+        return orig(node, service, hints, out);
+    }
+    let verdict = name_verdict(&host, service_port(service));
+    leave();
+    match verdict {
+        Ok((true, rule_port)) => {
+            let rc = orig(node, service, hints, out);
+            if rc == 0 && !out.is_null() {
+                remember_addrs(*out, rule_port);
+            }
+            rc
+        }
+        Ok((false, _)) => EAI_NONAME,
+        Err(code) => code,
+    }
+}
+
+unsafe extern "system" fn stub_gai(
+    node: *const u8,
+    service: *const u8,
+    hints: *const c_void,
+    out: *mut *mut AddrInfo,
+) -> i32 {
+    let orig: unsafe extern "system" fn(*const u8, *const u8, *const c_void, *mut *mut AddrInfo) -> i32 =
+        std::mem::transmute(ORIG_GAI.load(Ordering::SeqCst));
+    let Some(host) = cstr(node) else {
+        return orig(node, service, hints, out);
+    };
+    if !net_gate() || !enter() {
+        return orig(node, service, hints, out);
+    }
+    let verdict = name_verdict(&host, service_port_a(service));
+    leave();
+    match verdict {
+        Ok((true, rule_port)) => {
+            let rc = orig(node, service, hints, out);
+            if rc == 0 && !out.is_null() {
+                remember_addrs(*out, rule_port);
+            }
+            rc
+        }
+        Ok((false, _)) => EAI_NONAME,
+        Err(code) => code,
+    }
+}
+
+unsafe fn dns_verdict(host: &str) -> Result<(bool, u16), i32> {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok((true, 0));
+    }
+    match decide(protocol::OPEN_NET_NAME, host, 0) {
+        Some(v) => Ok(v),
+        None => Err(DNS_ERROR_RCODE_SERVER_FAILURE),
+    }
+}
+
+unsafe extern "system" fn stub_dns_w(
+    name: *const u16,
+    qtype: u16,
+    options: u32,
+    servers: *mut c_void,
+    out: *mut *mut c_void,
+    extra: *mut c_void,
+) -> i32 {
+    let orig: unsafe extern "system" fn(
+        *const u16, u16, u32, *mut c_void, *mut *mut c_void, *mut c_void,
+    ) -> i32 = std::mem::transmute(ORIG_DNS_W.load(Ordering::SeqCst));
+    let Some(host) = wstr(name) else {
+        return orig(name, qtype, options, servers, out, extra);
+    };
+    if !net_gate() || !enter() {
+        return orig(name, qtype, options, servers, out, extra);
+    }
+    let verdict = dns_verdict(&host);
+    leave();
+    match verdict {
+        Ok((true, rule_port)) => {
+            let rc = orig(name, qtype, options, servers, out, extra);
+            if rc == 0 && !out.is_null() {
+                remember_dns(*out as *mut u8, rule_port);
+            }
+            rc
+        }
+        Ok((false, _)) => DNS_ERROR_RCODE_NAME_ERROR,
+        Err(code) => code,
+    }
+}
+
+unsafe extern "system" fn stub_dns_a(
+    name: *const u8,
+    qtype: u16,
+    options: u32,
+    servers: *mut c_void,
+    out: *mut *mut c_void,
+    extra: *mut c_void,
+) -> i32 {
+    let orig: unsafe extern "system" fn(
+        *const u8, u16, u32, *mut c_void, *mut *mut c_void, *mut c_void,
+    ) -> i32 = std::mem::transmute(ORIG_DNS_A.load(Ordering::SeqCst));
+    let Some(host) = cstr(name) else {
+        return orig(name, qtype, options, servers, out, extra);
+    };
+    if !net_gate() || !enter() {
+        return orig(name, qtype, options, servers, out, extra);
+    }
+    let verdict = dns_verdict(&host);
+    leave();
+    match verdict {
+        Ok((true, rule_port)) => {
+            let rc = orig(name, qtype, options, servers, out, extra);
+            if rc == 0 && !out.is_null() {
+                remember_dns(*out as *mut u8, rule_port);
+            }
+            rc
+        }
+        Ok((false, _)) => DNS_ERROR_RCODE_NAME_ERROR,
+        Err(code) => code,
+    }
+}
+
+unsafe extern "system" fn stub_dns_utf8(
+    name: *const u8,
+    qtype: u16,
+    options: u32,
+    servers: *mut c_void,
+    out: *mut *mut c_void,
+    extra: *mut c_void,
+) -> i32 {
+    let orig: unsafe extern "system" fn(
+        *const u8, u16, u32, *mut c_void, *mut *mut c_void, *mut c_void,
+    ) -> i32 = std::mem::transmute(ORIG_DNS_UTF8.load(Ordering::SeqCst));
+    let Some(host) = cstr(name) else {
+        return orig(name, qtype, options, servers, out, extra);
+    };
+    if !net_gate() || !enter() {
+        return orig(name, qtype, options, servers, out, extra);
+    }
+    let verdict = dns_verdict(&host);
+    leave();
+    match verdict {
+        Ok((true, rule_port)) => {
+            let rc = orig(name, qtype, options, servers, out, extra);
+            if rc == 0 && !out.is_null() {
+                remember_dns(*out as *mut u8, rule_port);
+            }
+            rc
+        }
+        Ok((false, _)) => DNS_ERROR_RCODE_NAME_ERROR,
+        Err(code) => code,
+    }
+}
+
 fn install() -> Result<(), String> {
     // Every entry is a funnel, not a convenience API:
     // * `CreateProcessInternalW` (kernelbase) rather than `NtCreateUserProcess`:
@@ -682,7 +1129,7 @@ fn install() -> Result<(), String> {
     //   allowed to block, and every launch flavour funnels into it.
     // * the file/registry pair set is what the loader, msvcrt and `advapi32` all
     //   land on, so a callee cannot reach the object system around them.
-    const SLOTS: usize = 31;
+    const SLOTS: usize = 40;
     let specs: [(&[u8], &[u8]); SLOTS] = [
         (b"ntdll.dll\0", b"NtOpenProcess\0"),
         (b"kernelbase.dll\0", b"CreateProcessInternalW\0"),
@@ -715,6 +1162,15 @@ fn install() -> Result<(), String> {
         (b"ntdll.dll\0", b"NtSetInformationToken\0"),
         (b"shell32.dll\0", b"SHGetKnownFolderPath\0"),
         (b"shell32.dll\0", b"SHGetFolderPathW\0"),
+        (b"ws2_32.dll\0", b"connect\0"),
+        (b"ws2_32.dll\0", b"WSAConnect\0"),
+        (b"ws2_32.dll\0", b"sendto\0"),
+        (b"ws2_32.dll\0", b"WSASendTo\0"),
+        (b"ws2_32.dll\0", b"getaddrinfo\0"),
+        (b"ws2_32.dll\0", b"GetAddrInfoW\0"),
+        (b"dnsapi.dll\0", b"DnsQuery_W\0"),
+        (b"dnsapi.dll\0", b"DnsQuery_A\0"),
+        (b"dnsapi.dll\0", b"DnsQuery_UTF8\0"),
     ];
     let stubs: [*mut c_void; SLOTS] = [
         stub_open as *mut c_void,
@@ -748,6 +1204,15 @@ fn install() -> Result<(), String> {
         stub_set_info_token as *mut c_void,
         stub_known_folder as *mut c_void,
         stub_folder_path as *mut c_void,
+        stub_connect as *mut c_void,
+        stub_wsa_connect as *mut c_void,
+        stub_sendto as *mut c_void,
+        stub_wsa_sendto as *mut c_void,
+        stub_gai as *mut c_void,
+        stub_gai_w as *mut c_void,
+        stub_dns_w as *mut c_void,
+        stub_dns_a as *mut c_void,
+        stub_dns_utf8 as *mut c_void,
     ];
     let slots: [&AtomicUsize; SLOTS] = [
         &ORIG_OPEN,
@@ -781,6 +1246,15 @@ fn install() -> Result<(), String> {
         &ORIG_SET_INFO_TOKEN,
         &ORIG_KNOWN_FOLDER,
         &ORIG_FOLDER_PATH,
+        &ORIG_CONNECT,
+        &ORIG_WSA_CONNECT,
+        &ORIG_SENDTO,
+        &ORIG_WSA_SENDTO,
+        &ORIG_GAI,
+        &ORIG_GAIW,
+        &ORIG_DNS_W,
+        &ORIG_DNS_A,
+        &ORIG_DNS_UTF8,
     ];
 
     // Detours writes the trampoline back through the pointer only at commit, so
@@ -800,8 +1274,14 @@ fn install() -> Result<(), String> {
                     | b"NtQueryFullAttributesFile\0"
             )
     };
+    // The last `NET_SLOTS` entries are the socket stubs; without `--net` they
+    // stay unattached, so an unrelated worker never pays for patching ws2_32.
+    const NET_SLOTS: usize = 9;
     let mut targets: [*mut c_void; SLOTS] = [std::ptr::null_mut(); SLOTS];
     for i in 0..SLOTS {
+        if i >= SLOTS - NET_SLOTS && !protocol::client::net_gated() {
+            continue;
+        }
         targets[i] = find_export(specs[i].0, specs[i].1);
     }
     if targets[0].is_null() || targets[1].is_null() {
@@ -823,7 +1303,16 @@ fn install() -> Result<(), String> {
         // Per-attach status matters: a failed attach leaves the pointer at the
         // original function, which then looks like "stub never fires".
         let mut attached = String::new();
+        // `SBX_ONLY=0,2,5` (diagnostics): attach only these slots.
+        let only: Option<Vec<usize>> = std::env::var("SBX_ONLY")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
         for i in 0..SLOTS {
+            if let Some(o) = &only {
+                if !o.contains(&i) {
+                    continue;
+                }
+            }
             if early_owned(i) {
                 attached.push_str(&format!(" {i}:early"));
                 continue;
@@ -2684,7 +3173,9 @@ unsafe extern "system" fn stub_create_key(
             }
             status
         }
-        None => pass(orig),
+        None => {
+            pass(orig)
+        }
     }
 }
 

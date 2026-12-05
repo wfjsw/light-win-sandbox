@@ -77,6 +77,7 @@ pub struct Pending {
     dll: String,
     dll32: String,
     rules: String,
+    net: bool,
     bind: mpsc::Sender<(u32, usize, crate::shm::Chan, bool)>,
     armed: mpsc::Receiver<bool>,
     /// Staged early module, empty when not built.
@@ -103,7 +104,7 @@ impl Pending {
         if is32 && self.dll32.is_empty() {
             return Err("32-bit hook missing: sbbroker_hook32.dll".into());
         }
-        let chan = crate::shm::build(process, &self.rules, !self.native)?;
+        let chan = crate::shm::build(process, &self.rules, !self.native, self.net)?;
         let early = self.early.clone();
         // Fatal, not `unwrap_or(0)`: the patch below writes into the image.
         let image = if self.image != 0 { self.image } else { crate::spawn::image_base_checked(process)? };
@@ -204,7 +205,7 @@ pub fn arm(shared: &Arc<Shared>, pid: u32) -> Result<Pending, String> {
         session(&shared_clone, rx, armed_tx);
     });
 
-    Ok(Pending { native: false, image: 0, dll: shared.dll.clone(), dll32: shared.dll32.clone(), early: shared.early.clone(), rules: shared.policy.lock().unwrap().rules.origin.clone(), bind: tx, armed: armed_rx, join: Some(join), main_resumed: false })
+    Ok(Pending { native: false, image: 0, dll: shared.dll.clone(), dll32: shared.dll32.clone(), early: shared.early.clone(), rules: shared.policy.lock().unwrap().rules.origin.clone(), net: shared.net, bind: tx, armed: armed_rx, join: Some(join), main_resumed: false })
 }
 
 fn exit_code(handle: HANDLE) -> u32 {
@@ -519,8 +520,38 @@ impl<'a> Session<'a> {
             Kind::HandleProbe => Kind::HandleProbeReply,
             Kind::ObjectOpen => Kind::ObjectOpenReply,
             Kind::ProcessFromSection => Kind::ProcessFromSectionReply,
+            Kind::Net => Kind::NetReply,
             _ => return None,
         })
+    }
+
+    /// Network verdict. A socket has no handle, so the policy answer is the
+    /// whole reply; an unknown subject kind denies.
+    fn net(&mut self, req: &protocol::NetReq) -> Result<Vec<u8>, String> {
+        let kind = match req.kind {
+            protocol::OPEN_NET_NAME => "name",
+            protocol::OPEN_NET_ADDR => "addr",
+            _ => {
+                self.shared.log(&format!("[n] DENY (bad kind {}) {:?}", req.kind, req.value));
+                return Ok(protocol::NetRep { action: protocol::ACT_DENY, port: 0 }.encode());
+            }
+        };
+        let (action, port) = self
+            .shared
+            .policy
+            .lock()
+            .unwrap()
+            .decide_net(req.kind, &req.value, req.port as u16);
+        // `pass` cannot widen a socket; it is only another "yes".
+        let allow = !matches!(action, crate::rules::Action::Deny);
+        let action = if allow { protocol::ACT_ALLOW } else { protocol::ACT_DENY };
+        self.shared.log(&format!(
+            "[n] {} {kind} {:?}:{}",
+            if allow { "allow" } else { "DENY" },
+            req.value,
+            req.port
+        ));
+        Ok(protocol::NetRep { action, port: port as u32 }.encode())
     }
 
     /// The failure answer for a frame this server could not serve (garbled body,
@@ -571,6 +602,7 @@ impl<'a> Session<'a> {
                 pid: 0,
             }
             .encode(),
+            Kind::Net => protocol::NetRep { action: protocol::ACT_DENY, port: 0 }.encode(),
             _ => return None,
         })
     }
@@ -612,6 +644,7 @@ impl<'a> Session<'a> {
                 Kind::ProcessFromSectionReply,
                 self.process_from_section(&protocol::ProcessFromSectionReq::decode(payload).ok_or("short CPEX")?)?,
             ),
+            Kind::Net => (Kind::NetReply, self.net(&protocol::NetReq::decode(payload).ok_or("short NET")?)?),
             other => return Err(format!("unhandled kind {other:?}")),
         })
     }
@@ -666,7 +699,8 @@ impl<'a> Session<'a> {
     }
 
     fn open_process(&mut self, req: &protocol::OpenProcessReq) -> Result<Vec<u8>, String> {
-        let granted = match self.shared.policy.lock().unwrap().decide(req.target_pid, req.desired_access) {
+        let decided = self.shared.policy.lock().unwrap().decide(req.target_pid, req.desired_access);
+        let granted = match decided {
             Ok(rights) => rights,
             Err(status) => {
                 self.shared.log(&format!("[s] OpenProcess({}) denied", req.target_pid));

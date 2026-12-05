@@ -60,9 +60,31 @@ pub struct Rule {
 
 pub struct Rules {
     pub default: Action,
+    /// Network default when no `net` rule matches. No token can widen a socket,
+    /// so this is fail-closed.
+    pub default_net: Action,
     pub max_workers: usize,
     rules: Vec<Rule>,
     pub origin: String,
+}
+
+/// Splits a `net` pattern into (host, port). IPv6 is bracketed (`[::1]:443`);
+/// a bare literal is accepted too, and a colon that is part of the address is
+/// not read as a port delimiter.
+fn split_net(pattern: &str) -> (&str, Option<u16>) {
+    let p = pattern.trim();
+    if let Some(rest) = p.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            return (host, tail.strip_prefix(':').and_then(|v| v.parse().ok()));
+        }
+    }
+    match p.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => match port.parse() {
+            Ok(port) => (host, Some(port)),
+            Err(_) => (p, None),
+        },
+        _ => (p, None),
+    }
 }
 
 /// `*` wildcard match, anchored at both ends. Patterns are stored upper-case
@@ -131,6 +153,7 @@ reg   \\REGISTRY\\USER\\*         allow
         let text = std::fs::read_to_string(path).map_err(|e| format!("read {path:?}: {e}"))?;
         let mut rules = Rules {
             default: Action::Pass,
+            default_net: Action::Deny,
             max_workers: 8,
             rules: Vec::new(),
             origin: path.to_string_lossy().into_owned(),
@@ -145,6 +168,28 @@ reg   \\REGISTRY\\USER\\*         allow
             if head.eq_ignore_ascii_case("default") {
                 rules.default = Action::parse(it.next().unwrap_or(""))
                     .ok_or_else(|| format!("{path:?}:{}: bad default", n + 1))?;
+                continue;
+            }
+            if head.eq_ignore_ascii_case("net") {
+                let what = it.next().unwrap_or("");
+                if what.eq_ignore_ascii_case("default") {
+                    rules.default_net = Action::parse(it.next().unwrap_or(""))
+                        .ok_or_else(|| format!("{path:?}:{}: bad net default", n + 1))?;
+                    continue;
+                }
+                let action = Action::parse(it.next().unwrap_or(""))
+                    .ok_or_else(|| format!("{path:?}:{}: bad net action", n + 1))?;
+                let (host, _) = split_net(what);
+                let kind = if host.parse::<std::net::IpAddr>().is_ok() {
+                    protocol::OPEN_NET_ADDR
+                } else {
+                    protocol::OPEN_NET_NAME
+                };
+                rules.rules.push(Rule {
+                    kind,
+                    pattern: what.to_ascii_uppercase(),
+                    action,
+                });
                 continue;
             }
             if head.eq_ignore_ascii_case("max_workers") {
@@ -210,6 +255,26 @@ reg   \\REGISTRY\\USER\\*         allow
             return Action::Pass;
         }
         self.default
+    }
+
+    /// Network verdict, first match wins. A rule without a port answers for
+    /// every port. The second element is the rule's port (0 = any), returned
+    /// so the hook can cache name answers with the port that was validated.
+    pub fn decide_net(&self, kind: u32, value: &str, port: u16) -> (Action, u16) {
+        let subject = value.trim().to_ascii_uppercase();
+        for rule in &self.rules {
+            if rule.kind != kind {
+                continue;
+            }
+            let (pattern, rule_port) = split_net(&rule.pattern);
+            if rule_port.is_some_and(|p| p != port) {
+                continue;
+            }
+            if glob(pattern, &subject) {
+                return (rule.action, rule_port.unwrap_or(0));
+            }
+        }
+        (self.default_net, 0)
     }
 
     /// True when some `allow` rule for this kind names a descendant of `path`.

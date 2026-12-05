@@ -81,6 +81,10 @@ pub enum Kind {
     /// `NtCreateProcessEx` with its own token, which the restricted token cannot.
     ProcessFromSection = 23,
     ProcessFromSectionReply = 24,
+    /// Worker -> broker: "may this socket target / name be used?" A
+    /// stateless verdict; the hook caches it.
+    Net = 25,
+    NetReply = 26,
 }
 
 impl Kind {
@@ -110,6 +114,8 @@ impl Kind {
             22 => Kind::ObjectOpenReply,
             23 => Kind::ProcessFromSection,
             24 => Kind::ProcessFromSectionReply,
+            25 => Kind::Net,
+            26 => Kind::NetReply,
             _ => return None,
         })
     }
@@ -852,6 +858,10 @@ pub const OPEN_SEMA: u32 = 6;
 pub const OPEN_SECTION: u32 = 7;
 /// Keyed events: create-only, one shared event per key (`NtCreateKeyedEvent`).
 pub const OPEN_KEYED: u32 = 8;
+/// Network subjects: a host name exactly as the caller wrote it, or a
+/// canonical numeric address. `NetReq.port` is 0 when there is none yet.
+pub const OPEN_NET_NAME: u32 = 9;
+pub const OPEN_NET_ADDR: u32 = 10;
 
 /// Policy outcome. `PASS` means "not decided here, call the real API": the
 /// lowbox token is then the decider, which is also the fail-safe direction.
@@ -891,6 +901,41 @@ impl HandleProbeRep {
 }
 
 /// One open request for either object class; the unused fields stay zero.
+/// Network decision. `port` is the caller's port, 0 when it has none yet
+/// (a bare name lookup).
+pub struct NetReq {
+    pub kind: u32,
+    pub port: u32,
+    pub value: String,
+}
+
+impl NetReq {
+    pub fn encode(&self) -> Vec<u8> {
+        Writer::new().u32(self.kind).u32(self.port).str(&self.value).finish()
+    }
+    pub fn decode(b: &[u8]) -> Option<NetReq> {
+        let mut r = Reader::new(b);
+        Some(NetReq { kind: r.u32()?, port: r.u32()?, value: r.str()? })
+    }
+}
+
+/// `port` echoes the matching rule's port (0 = any) so the hook can cache the
+/// name's addresses with the port that was actually validated.
+pub struct NetRep {
+    pub action: u32,
+    pub port: u32,
+}
+
+impl NetRep {
+    pub fn encode(&self) -> Vec<u8> {
+        Writer::new().u32(self.action).u32(self.port).finish()
+    }
+    pub fn decode(b: &[u8]) -> Option<NetRep> {
+        let mut r = Reader::new(b);
+        Some(NetRep { action: r.u32()?, port: r.u32()? })
+    }
+}
+
 pub struct ObjectOpenReq {
     pub kind: u32,
     pub access: u32,

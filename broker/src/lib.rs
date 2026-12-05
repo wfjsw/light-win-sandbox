@@ -100,6 +100,8 @@ pub struct Shared {
     pub token: HANDLE,
     /// Backend chosen for launches (`broker` or `psec`).
     pub backend: Backend,
+    /// Network gating (`--net`).
+    pub net: bool,
     pub job: HANDLE,
     pub dll: String,
     /// 32-bit hook for WOW64 children; empty when not built.
@@ -191,6 +193,8 @@ pub struct Config {
     pub level: token::Level,
     /// Kernel-side enforcement (`psec`) or broker-only (default).
     pub backend: Backend,
+    /// Gate socket targets and name lookups through the broker (`--net`).
+    pub net: bool,
     /// Job `ActiveProcessLimit`, 0 = no cap.
     pub job_procs: u32,
     /// Job process and job memory cap in MB, 0 = no cap.
@@ -232,6 +236,7 @@ impl Default for Config {
             // The restricted ladder is the default: no profile and no DACL write.
             level: token::Level::Restricted,
             backend: Backend::Broker,
+            net: false,
             job_procs: 0,
             job_mem_mb: 0,
             job_prio: 0x4000, // below normal
@@ -314,6 +319,7 @@ fn parse_argv(argv: &[String]) -> Result<Config, Error> {
     let mut probe = false;
     let mut plain = false;
     let mut level = token::Level::Restricted;
+    let mut net = std::env::var_os("SBX_NET").is_some();
     let mut backend = match std::env::var("SBX_BACKEND") {
         Ok(v) => Backend::parse(&v)?,
         Err(_) => Backend::Broker,
@@ -367,6 +373,7 @@ fn parse_argv(argv: &[String]) -> Result<Config, Error> {
             }
             "--level" => level = token::Level::parse(value(argv, &mut i, "--level")?)?,
             "--backend" => backend = Backend::parse(value(argv, &mut i, "--backend")?)?,
+            "--net" => net = true,
             "--nojob" => no_job = true,
             "--job-procs" => job_procs = value(argv, &mut i, "--job-procs")?.parse().map_err(|_| "bad --job-procs")?,
             "--job-mem" => job_mem_mb = value(argv, &mut i, "--job-mem")?.parse().map_err(|_| "bad --job-mem")?,
@@ -401,6 +408,7 @@ fn parse_argv(argv: &[String]) -> Result<Config, Error> {
         plain,
         level,
         backend,
+        net,
         job_procs,
         job_mem_mb,
         job_prio,
@@ -659,6 +667,7 @@ fn run_inner(config: &Config) -> Result<(), Error> {
     let shared = Arc::new(Shared {
         token,
         backend: args.backend,
+        net: args.net,
         job,
         dll: staged.to_string_lossy().into_owned(),
         dll32: staged32.clone(),
@@ -1120,7 +1129,7 @@ mod tests {
     #[test]
     fn every_flag_reaches_its_field() {
         let c = parse(&[
-            "--policy", "p.txt", "--keep", "--nojob", "--probe", "--plain",
+            "--policy", "p.txt", "--keep", "--nojob", "--probe", "--plain", "--net",
             "--hit-log", "h.log", "--dll", "d.dll", "--cwd", r"C:\x",
             r"C:\app.exe", "a", "b",
         ])

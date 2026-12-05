@@ -722,6 +722,30 @@ Two more were considered and are deliberately **not** `--backend` values:
   by the broker so teardown survives a crash, and DNS is the hard part (address
   rules first). Fits later as a `--net` dimension beside `psec`, not as a backend.
 
+### 7.6 Network gating (`--net`)
+
+WFP wants a package SID (`ALE_PACKAGE_ID`); this token has none, and keying on
+`ALE_APP_ID` covers only one image, never children, and shares between concurrent
+same-image workers. The decision point is therefore the **socket stub**, exactly
+like the file stubs: the broker decides, in-process hooks only carry the verdict.
+
+- Hooked: `connect`, `WSAConnect`, `sendto`, `WSASendTo`, `getaddrinfo`,
+  `GetAddrInfoW`, `DnsQuery_W/A/UTF8`. Without `--net` none of them is attached
+  (`INIT_NET` in the init block gates both install and every stub).
+- Policy: `net <host|ip>[:port] allow|deny` and `net default allow|deny`
+  (default deny), first match, anchored `*` glob, port equal when the rule has
+  one. `[::1]:443` is the v6 form.
+- The broker answers `allow`/`deny`; the hook answers `WSAECONNREFUSED` or
+  `EAI_NONAME`. An allowed name's addresses are cached with the rule's port
+  (60 s, 256 entries) and an allowed address likewise, so a name rule covers the
+  connects that follow it. Loopback is allowed without a broker round trip.
+- Fail-closed: unknown subject kinds deny; a dead broker denies the call. A
+  `net`-less policy under `--net` therefore blocks everything but loopback.
+- Limits: `ConnectEx` (via `WSAIoctl`) and raw `\Device\Afd` IO bypass the stub;
+  `GetAddrInfoExW` is not hooked. `GetAddrInfoW` inside the worker resolves
+  through the registry-hook path and is flaky on this build, so name rules are
+  tested for the verdict, address rules for end to end.
+
 ## 8. Child spawn
 
 Two shapes, one sequence. `CreateProcessInternalW` (kernelbase — what every `CreateProcess*`

@@ -18,6 +18,7 @@ export MSYS_NO_PATHCONV=1
 export MSYS2_ARG_CONV_EXCL='*'
 cd "$(dirname "$0")/.." || exit 1
 BIN=target/release/sbbroker.exe
+BIN_LOG=$(dirname "$BIN")/sbbroker.log
 # `_probe` lives at the repo root, one level above this project dir, so derive it
 # from the script location (a clone anywhere works). The historical absolute path
 # stays the fallback: the probes are built there by hand, and a checkout that
@@ -38,7 +39,7 @@ ICACLS=$CROOT/Windows/System32/icacls.exe
 PUB_UNIX=$CROOT/Users/Public
 
 # The case list lives up here so `--list` works before any profile probing.
-CASES='chain gate early psec reg ceiling storm kill bigframe ringstorm sbxbogus bypass filecreate regcreate objrules levels joblimits dll win32 win32_loop natex natex_ex natex_bogus natex32 cross64_32 cross32_64 cross32_32 attr32 reg32 console gui desk purge keep cpwnull'
+CASES='chain gate early psec net reg ceiling storm kill bigframe ringstorm sbxbogus bypass filecreate regcreate objrules levels joblimits dll win32 win32_loop natex natex_ex natex_bogus natex32 cross64_32 cross32_64 cross32_32 attr32 reg32 console gui desk purge keep cpwnull'
 usage() {
   cat <<EOF
 usage: bash tests/run.sh [case ...]
@@ -207,6 +208,14 @@ run_noearly() { # run with the early module disabled (env can't see shell functi
 run_psec() { # run under the kernel-enforced backend; keeps stderr for the marker
   local policy="$1"; shift
   ( export SBX_BACKEND=psec; run_err "$policy" "$@" )
+}
+
+run_net() { # run with network gating (`--net`); assertions read the broker log
+  local policy="$1"; shift
+  pol "$policy" > "$WORK_UNIX/policy.txt"
+  : > "$BIN_LOG"
+  FORKTEST_LOG="$LOG_WIN/forktest.log" KILLTEST_LOG="$LOG_WIN/killtest.log" \
+    timeout -k 5 30 "$BIN" --keep --net --policy "$WORK_WIN/policy.txt" --cwd 'C:\Windows\System32' "$@" 2>/dev/null
 }
 
 run_err() { # like run, but keeps stderr: the broker reports its own pid there
@@ -378,6 +387,35 @@ default pass' C:/Windows/System32/cmd.exe /c type 'C:\Windows\win.ini'; cat "$CA
   printf '%s' "$out" | grep -q 'Access is denied' \
     && ok 'psec: kernel deny is enforced' \
     || bad psec "deny: $out"
+}
+
+case_net() {
+  # The kernel has no per-process key for this token, so the decision point is
+  # the socket stub: the broker answers and the probe's own result is the proof.
+  local out allow probe_win
+  probe_win=$(unix2win "$PROBE")
+  allow="file $probe_win\\* allow"
+  out=$(cap run_net "net default deny
+$allow" "$PROBE/netmain.exe" conn 1.1.1.1 443; cat "$CASE_OUT"; echo "rc=$?")
+  printf '%s' "$out" | grep -q 'err=10061' && grep -qa '\[n\] DENY addr "1.1.1.1":443' "$BIN_LOG" \
+    && ok 'net: unlisted address refused' || bad net "$out"
+
+  out=$(cap run_net "net default deny
+net 1.1.1.1:443 allow
+$allow" "$PROBE/netmain.exe" conn 1.1.1.1 443; cat "$CASE_OUT"; echo "rc=$?")
+  printf '%s' "$out" | grep -q 'conn rc=0' && grep -qa '\[n\] allow addr "1.1.1.1":443' "$BIN_LOG" \
+    && ok 'net: listed address allowed' || bad net "$out"
+
+  out=$(cap run_net "net default deny
+net 1.1.1.1:443 allow
+$allow" "$PROBE/netmain.exe" get www.google.com; cat "$CASE_OUT"; echo "rc=$?")
+  printf '%s' "$out" | grep -q 'get rc=11001' && grep -qa '\[n\] DENY name "www.google.com"' "$BIN_LOG" \
+    && ok 'net: unlisted name refused' || bad net "$out"
+
+  out=$(cap run_net "net default deny
+$allow" "$PROBE/netmain.exe" conn 127.0.0.1 1; cat "$CASE_OUT"; echo "rc=$?")
+  printf '%s' "$out" | grep -q 'err=10061' && ! grep -qa '\[n\].*127.0.0.1' "$BIN_LOG" \
+    && ok 'net: loopback bypasses the broker' || bad net "$out"
 }
 
 case_reg() {

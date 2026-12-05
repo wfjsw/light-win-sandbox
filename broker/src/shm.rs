@@ -337,7 +337,7 @@ impl Drop for BuildGuard {
     }
 }
 
-pub fn build(process: HANDLE, rules: &str, inline: bool) -> Result<Chan, String> {
+pub fn build(process: HANDLE, rules: &str, inline: bool, net: bool) -> Result<Chan, String> {
     unsafe {
         let mut section: HANDLE = std::ptr::null_mut();
         let mut size: i64 = SIZE as i64;
@@ -474,7 +474,8 @@ pub fn build(process: HANDLE, rules: &str, inline: bool) -> Result<Chan, String>
             std_in: std[0],
             std_out: std[1],
             std_err: std[2],
-            flags: if inline { protocol::transport::INIT_INLINE_BOOT } else { 0 },
+            flags: (if inline { protocol::transport::INIT_INLINE_BOOT } else { 0 })
+                | (if net { protocol::transport::INIT_NET } else { 0 }),
             early: 0,
             hook_base: 0,
         };
