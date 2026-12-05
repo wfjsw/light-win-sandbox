@@ -724,6 +724,21 @@ Two more were considered and are deliberately **not** `--backend` values:
   broker so teardown survives a crash, and DNS is the hard part. Not needed while the
   socket hook carries `--net` (§7.6).
 
+  How a per-run block would actually be built, if wanted: `NtCreateToken` with a
+  fresh `AllocateLocallyUniqueId` authentication id, `TokenPrimary`, a synthetic
+  `S-1-5-21-…` user SID as User and Owner, the real user SID as `PrimaryGroup` and
+  in `Groups` (with Everyone/AU/INTERACTIVE/Users/RESTRICTED, so stock ACLs keep
+  working), all privileges disabled, and a default DACL granting the real user and
+  the synthetic SID; then `CreateRestrictedToken` over it plus the usual integrity
+  write. The filter is a block on the ALE connect layers with one `ALE_USER_ID`
+  condition: a self-relative SD whose DACL grants the synthetic SID
+  `FWP_ACTRL_MATCH_FILTER`. The engine runs an access check there, not SID
+  equality, and a true condition only lets the action arbitrate. Costs: no profile
+  (`HKCU` becomes a volatile `\Registry\User\<SID>`, `LookupAccountSid` and
+  `GetUserName` stay empty, network auth as that user is unreliable),
+  `SeCreateTokenPrivilege` on top of the debugger's, and the filters must exist
+  before the worker runs and die with the dynamic session.
+
 ### 7.6 Network gating (`--net`)
 
 WFP wants a package SID (`ALE_PACKAGE_ID`); this token has none, and keying on
