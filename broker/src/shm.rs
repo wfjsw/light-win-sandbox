@@ -542,11 +542,7 @@ pub fn spawn_thread(process: HANDLE, start: usize, argument: usize) -> Result<HA
 /// table. Detours refuses cross-bitness, so the patching runs in a host of the
 /// child's own width.
 pub(crate) fn run_patch32(process: HANDLE, image: usize, dll: &str) -> Result<(), String> {
-    let helper = std::env::current_exe()
-        .map_err(|e| format!("current_exe: {e}"))?
-        .parent()
-        .ok_or("no exe dir")?
-        .join("sbxpatch32.exe");
+    let helper = crate::assets_dir().join("sbxpatch32.exe");
     if !helper.is_file() {
         return Err(format!("helper missing: {helper:?}"));
     }

@@ -51,7 +51,6 @@ mod spawn;
 pub mod token;
 pub use api::Session;
 
-use std::fs;
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
@@ -233,6 +232,10 @@ pub struct Config {
     pub cwd: String,
     /// Hook DLL to stage; `None` uses `sbbroker_hook.dll` next to the broker.
     pub dll: Option<PathBuf>,
+    /// Install directory holding the hook DLLs, the early module and the patch
+    /// helper; `None` uses the running exe's directory (`sbxpatch32.exe` too).
+    /// `sbbroker.log` and the implicit `policy.txt` live there as well.
+    pub assets: Option<PathBuf>,
     /// Policy file; `None` bootstraps `policy.txt` next to the broker once.
     pub policy: Option<PathBuf>,
     /// Hook log path; `None` writes `hook.log` in the work directory.
@@ -281,6 +284,7 @@ impl Default for Config {
             // always present.
             cwd: String::from("C:\\Windows\\System32"),
             dll: None,
+            assets: None,
             policy: None,
             hit_log: None,
             probe: false,
@@ -356,8 +360,19 @@ pub static NO_JOB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// can remove them as well. The success path purges at the end of `run`; without
 /// this a failed spawn left an `sbx-stage-*`/`sbx-work-*` pair behind on every
 /// error (measured: `sbx-*` dirs +2 per failed run, +0 per clean one).
-pub static PURGE_DIRS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
-pub static KEEP_DIRS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ASSETS: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Directory holding the hook DLLs, the early module and the patch helper:
+/// [`Config::assets`], else the running exe's directory.
+pub(crate) fn assets_dir() -> std::path::PathBuf {
+    if let Some(p) = ASSETS.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return p;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_default()
+}
 
 fn parse_argv(argv: &[String]) -> Result<Config, Error> {
     let mut app = None;
@@ -459,6 +474,7 @@ fn parse_argv(argv: &[String]) -> Result<Config, Error> {
         app_args,
         cwd,
         dll,
+        assets: None,
         policy,
         hit_log,
         probe,
@@ -539,15 +555,14 @@ fn cmdline_for(app: &str, args: &[String]) -> String {
 /// (policy, WFP) passed. The tree lives until the [`Session`] is dropped (or
 /// [`Session::wait`] saw it exit); an `Err` purges the run's directories.
 pub fn start(config: Config) -> Result<Session, Error> {
-    KEEP_DIRS.store(config.keep, Ordering::SeqCst);
-    // The statics outlive one call; a second run in the same process must not
-    // inherit — and then purge — the directories the first one recorded.
-    PURGE_DIRS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    match start_body(config) {
+    let keep = config.keep;
+    // Per call, not process-global: two live sessions keep their own dirs.
+    let mut purge: Vec<PathBuf> = Vec::new();
+    match start_body(config, &mut purge) {
         Ok(s) => Ok(s),
         Err(e) => {
-            if !KEEP_DIRS.load(Ordering::SeqCst) {
-                for d in PURGE_DIRS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if !keep {
+                for d in &purge {
                     let _ = std::fs::remove_dir_all(d);
                 }
             }
@@ -578,18 +593,27 @@ impl Drop for Shared {
     }
 }
 
-fn start_body(config: Config) -> Result<api::Session, Error> {
+fn start_body(config: Config, purge: &mut Vec<PathBuf>) -> Result<api::Session, Error> {
     let t_start = std::time::Instant::now();
     let args = &config;
     macro_rules! stage { ($n:expr) => { if std::env::var("SBX_PROXY_AT").map(|v| v == $n).unwrap_or(false) { if let Some(w) = gui::create_proxy() { eprintln!("[bisect] stage {} ok {w:p}", $n); unsafe { gui::destroy_proxy(w) }; } else { eprintln!("[bisect] stage {} failed", $n); } } }; }
     stage!("1");
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .ok_or("cannot locate own directory")?;
+    let exe_dir = match &args.assets {
+        Some(p) => p.clone(),
+        None => std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+            .ok_or("cannot locate own directory")?,
+    };
+    *ASSETS.lock().unwrap_or_else(|e| e.into_inner()) = Some(exe_dir.clone());
 
+    // Append: a host may run two sessions, and the suite truncates the log itself.
     let log_path = exe_dir.join("sbbroker.log");
-    let log = File::create(&log_path).map_err(|e| format!("log {log_path:?}: {e}"))?;
+    let log = File::options()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("log {log_path:?}: {e}"))?;
 
     // Policy: an explicit `--policy` path must exist (a typo must not silently
     // degrade to defaults); the implicit one next to the exe is created once.
@@ -694,7 +718,6 @@ fn start_body(config: Config) -> Result<api::Session, Error> {
         eprintln!("[main] open helper as worker token: h={handle:?} err={err}");
     }
 
-    KEEP_DIRS.store(args.keep, std::sync::atomic::Ordering::SeqCst);
     let work_root = acl::work_root()?;
     // The hook opens its log before it is armed, so that open bypasses the relay and
     // is checked by the kernel under the worker token; the label lets it write.
@@ -711,14 +734,11 @@ fn start_body(config: Config) -> Result<api::Session, Error> {
             acl::label_low(dir);
         }
     }
-    {
-        // Recorded before anything can fail: from here on an Err must clean up.
-        let mut d = PURGE_DIRS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(dir) = staged.parent() {
-            d.push(dir.to_path_buf());
-        }
-        d.push(work_root.clone());
+    // Recorded before anything can fail: from here on an Err must clean up.
+    if let Some(dir) = staged.parent() {
+        purge.push(dir.to_path_buf());
     }
+    purge.push(work_root.clone());
     eprintln!("[main] pid={} stage={} work={}", std::process::id(), staged.display(), work_root.display());
     NO_JOB.store(args.no_job, Ordering::SeqCst);
 
@@ -744,7 +764,7 @@ fn start_body(config: Config) -> Result<api::Session, Error> {
             fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
             fn GetLastError() -> u32;
         }
-        let helper = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("sbxpatch32.exe"))).unwrap_or_else(|| std::path::PathBuf::from("sbxpatch32.exe"));
+        let helper = crate::assets_dir().join("sbxpatch32.exe");
         let mut app: Vec<u16> = helper.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
         let mut cmd: Vec<u16> = "sbxpatch32.exe".encode_utf16().chain(std::iter::once(0)).collect();
         let mut si: spawn::StartupInfoW = unsafe { std::mem::zeroed() };

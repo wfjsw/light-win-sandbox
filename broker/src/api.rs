@@ -25,6 +25,7 @@ extern "system" {
     fn GetProcessId(h: HANDLE) -> u32;
     fn MsgWaitForMultipleObjects(count: u32, handles: *const HANDLE, all: i32, ms: u32, mask: u32) -> u32;
     fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
+    fn TerminateJobObject(job: HANDLE, code: u32) -> i32;
 }
 
 /// A running broker session. Dropping it (or [`Session::close`]) closes the
@@ -64,6 +65,11 @@ impl Session {
         Session { root, shared, mirror, keep, staged_dir, work_root }
     }
 
+    /// Stage directory of this run (removed by the drop unless `keep`).
+    pub fn staged_dir(&self) -> &std::path::Path {
+        &self.staged_dir
+    }
+
     /// Pid of the root worker.
     pub fn pid(&self) -> u32 {
         unsafe { GetProcessId(self.root) }
@@ -98,6 +104,8 @@ impl Session {
                     break;
                 }
                 if w == WAIT_TIMEOUT && ms == 0 {
+                    // The caller may wait again: stop the clip thread spinning.
+                    shared.clip_run.store(false, std::sync::atomic::Ordering::SeqCst);
                     return Ok(None);
                 }
                 if w == WAIT_OBJECT_0 + 1 && shared.proxy_on {
@@ -142,6 +150,7 @@ impl Session {
                     Some(_) => slice(deadline),
                 };
                 if ms == 0 && deadline.is_some() {
+                    shared.clip_run.store(false, std::sync::atomic::Ordering::SeqCst);
                     return Ok(None);
                 }
                 if unsafe { WaitForSingleObject(self.root, ms) } == WAIT_OBJECT_0 {
@@ -169,6 +178,15 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // Terminate before waiting for anyone: server threads block until their
+        // workers die and only termination ends them, so a bare Arc poll with a
+        // live root would stall and leak.
+        if !self.shared.job.is_null() {
+            unsafe { TerminateJobObject(self.shared.job, 0) };
+        } else {
+            crate::spawn::terminate(self.root);
+        }
+        self.shared.clip_run.store(false, std::sync::atomic::Ordering::SeqCst);
         unsafe { CloseHandle(self.root) };
         // Hand the user's desktop back first: a run that died holding the switch
         // would otherwise leave them on a screen with no taskbar.

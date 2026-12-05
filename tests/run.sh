@@ -197,6 +197,7 @@ pol() {
 run() { # run <policy-text> <app> [args...]
   local policy="$1"; shift
   pol "$policy" > "$WORK_UNIX/policy.txt"
+  : > "$BIN_LOG"
   FORKTEST_LOG="$LOG_WIN/forktest.log" KILLTEST_LOG="$LOG_WIN/killtest.log" \
     timeout -k 5 40 "$BIN" --keep --policy "$WORK_WIN/policy.txt" --cwd 'C:\Windows\System32' "$@" 2>/dev/null
 }
@@ -222,6 +223,7 @@ run_net() { # run with network gating (`--net`); assertions read the broker log
 run_err() { # like run, but keeps stderr: the broker reports its own pid there
   local policy="$1"; shift
   pol "$policy" > "$WORK_UNIX/policy.txt"
+  : > "$BIN_LOG"
   FORKTEST_LOG="$LOG_WIN/forktest.log" KILLTEST_LOG="$LOG_WIN/killtest.log" \
     timeout -k 5 40 "$BIN" --keep --policy "$WORK_WIN/policy.txt" --cwd 'C:\Windows\System32' "$@" 2>&1
 }

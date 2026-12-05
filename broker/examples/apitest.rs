@@ -7,7 +7,18 @@
 //! only) a WFP start without a system token fails closed.
 use std::time::Duration;
 
+use std::ffi::c_void;
+
 use sbbroker::{start, Config, NetMode};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CloseHandle(h: *mut c_void) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+    fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
+}
+
+const SYNCHRONIZE: u32 = 0x0010_0000;
 
 fn write_policy(dir: &str, mode: u8) -> std::path::PathBuf {
     let path = std::path::Path::new(dir).join(format!("policy-{mode}.txt"));
@@ -55,6 +66,35 @@ fn leg(app: &str, dir: &str, mode: u8) -> bool {
     }
 }
 
+fn drop_leg(dir: &str) -> bool {
+    let mut config = Config::default();
+    config.app = r"C:\Windows\System32\cmd.exe".into();
+    config.app_args = vec!["/c".into(), "timeout".into(), "/t".into(), "60".into()];
+    config.policy = Some(write_policy(dir, 0));
+    config.level = sbbroker::token::Level::Limited;
+    let session = match start(config) {
+        Ok(s) => s,
+        Err(e) => {
+            println!("RESULT FAIL leg=drop start={e}");
+            return false;
+        }
+    };
+    let pid = session.pid();
+    let stage = session.staged_dir().to_path_buf();
+    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    drop(session);
+    if handle.is_null() {
+        println!("RESULT FAIL leg=drop open pid={pid}");
+        return false;
+    }
+    let waited = unsafe { WaitForSingleObject(handle, 10_000) };
+    unsafe { CloseHandle(handle) };
+    let stage_gone = !stage.exists();
+    let good = waited == 0 && stage_gone;
+    println!("RESULT {} leg=drop wait={waited} stage_gone={stage_gone}", if good { "PASS" } else { "FAIL" });
+    good
+}
+
 fn fail_closed(app: &str, dir: &str) -> bool {
     std::env::set_var("SBX_NO_SYSTEM", "1");
     let outcome = start(config(app, dir, 2));
@@ -79,6 +119,7 @@ fn main() {
     let (app, dir) = (args[1].as_str(), args[2].as_str());
     let mut ok = leg(app, dir, 0);
     ok &= leg(app, dir, 1);
+    ok &= drop_leg(dir);
     if args[3] == "1" {
         ok &= fail_closed(app, dir);
     }

@@ -18,7 +18,9 @@ sorted list of failed case names, and `no such case:` + usage (exit 2) for an un
 
 The `api` case runs `target/release/examples/apitest.exe` (the broker lib in an
 exe) against `_probe/netmain.exe`; `build.sh` builds it and copies the hook DLLs
-beside it, so a plain `cargo build` leaves the case skipping. The `netwfp` case
+beside it, so a plain `cargo build` leaves the case skipping. The drop leg starts
+a 60 s worker, drops the unwaited session and asserts the pid and the stage dir
+are gone. The `netwfp` case
 skips on an unelevated host; its WFP legs exist for an elevated one.
 
 **Run cases one at a time, and never two suites at once.** `cleanup()` runs before and after

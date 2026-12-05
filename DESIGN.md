@@ -781,10 +781,16 @@ is a thin CLI over exactly the same `start` plus a wait.
 - `Session::pid`, `Session::wait(Option<Duration>)` (`Some(code)`, or `Ok(None)`
   after the timeout), `Session::close`. `wait` keeps pumping GUI messages and the
   clipboard while it blocks, as the CLI always did.
-- Dropping the session closes the root handle and then the job object:
-  `KILL_ON_JOB_CLOSE` takes the whole tree down. The stage/work dirs are purged
-  unless `Config::keep`, the user's desktop is handed back, the proxy window is
-  destroyed and the WFP gate (dynamic session included) is dropped.
+- Dropping the session terminates the job first (else the root), so server
+  threads end, then closes the root handle and the job object. The stage/work
+  dirs are purged unless `Config::keep`, the user's desktop is handed back, the
+  proxy window is destroyed and the WFP gate (dynamic session included) drops.
+- `wait(Some(..))` that times out leaves the session live and clears the clip
+  signal, so a later `wait` or drop is safe.
+- `Config::assets` names the install directory (hook DLLs, early module, patch
+  helper); `None` uses the running exe's directory, where `sbbroker.log` (opened
+  for append) and the implicit `policy.txt` live too. Dirs, keep and the purge
+  list are per session, so two live sessions do not clobber each other.
 - `Config` is the whole surface — image, args, cwd, `policy: Option<PathBuf>`,
   `level` (`token::Level`), `net` (`Off`/`Api`/`Wfp`/`Both`), job limits, `keep`.
   The CLI flags and `SBX_*` variables only prefill it.
@@ -1154,7 +1160,7 @@ not be written as a 64-bit value.
 | `keep` | the mirror image: with `--keep` both dirs must still exist after the worker exits (they carry `hook.log` and the staged DLL), and the case removes them again |
 | `cpwnull` | `CreateProcessInternalW` called with a `NULL` `lpProcessInformation` (`cpwnull.exe`): the call must succeed and the child must still be adopted, resumed and run — the stub keeps its own `PROCESS_INFORMATION` for that (§8) |
 | `netwfp` | kernel WFP enforcement, `--net-mode wfp` (needs elevation, skips otherwise): loopback/DNS pass, an IPv4 connect is blocked; with `SBX_NO_SYSTEM=1` the broker fails closed without spawning |
-| `api` | the Rust API through `examples/apitest`: `start` hands back a session with a pid, `wait` yields 0 for an allowed IPv4 connect and non-zero for a denied one, and (elevated) a WFP start without a system token fails before any spawn |
+| `api` | the Rust API through `examples/apitest`: `start` hands back a session with a pid, `wait` yields 0 for an allowed IPv4 connect and non-zero for a denied one, (elevated) a WFP start without a system token fails before any spawn, and a dropped, unwaited session's process is gone with its stage dir |
 
 Prerequisites (once): the x86 Detours build, `sbxpatch32.exe`, and the `case_gate` secret
 (`%PUBLIC%\sbxsecret.txt` with the `ALL APPLICATION PACKAGES` ACE removed) — see `tests/README.md`.
