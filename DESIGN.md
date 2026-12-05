@@ -715,12 +715,14 @@ Two more were considered and are deliberately **not** `--backend` values:
   per sandbox, best-effort teardown, one VM per logon. This host has it enabled
   (`WindowsSandbox.exe`, `HvHost`/`vmcompute` running).
 - **WFP**: not a file backend but a *network* axis (`fwpuclnt.dll`,
-  `FWPM_LAYER_ALE_AUTH_CONNECT`). The worker token is a restricted token with no
-  package SID (`token.rs`), so the natural scoping key `ALE_PACKAGE_ID` only exists
-  under `psec`, where the PSEC AppContainer supplies it; otherwise filters key on the
-  image path (`ALE_APP_ID`). It needs admin for the engine, a dynamic session owned
-  by the broker so teardown survives a crash, and DNS is the hard part (address
-  rules first). Fits later as a `--net` dimension beside `psec`, not as a backend.
+  `FWPM_LAYER_ALE_AUTH_CONNECT`). `ALE_PACKAGE_ID` is exact but needs a package SID
+  the restricted token lacks; `ALE_APP_ID` is one image path and misses children.
+  `ALE_USER_ID` is **not** user-SID equality but an access check against a security
+  descriptor, so a constant SD testing a SID every worker carries (e.g. `RESTRICTED`)
+  is a cheap discriminator that needs no LowBox; a per-run SID would need
+  `NtCreateToken` or a package SID. It needs admin, a dynamic session owned by the
+  broker so teardown survives a crash, and DNS is the hard part. Not needed while the
+  socket hook carries `--net` (§7.6).
 
 ### 7.6 Network gating (`--net`)
 
