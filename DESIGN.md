@@ -701,6 +701,27 @@ lost) and the VM/session backends (whole-sandbox, hook off). Learning mode
 (`captureDenials: block|allow`, ETL decoded after exit) is the next useful step; see
 §14.
 
+Two more were considered and are deliberately **not** `--backend` values:
+
+- **Windows Sandbox** (`windows_sandbox`, experimental in MXC): a whole VM. v2's
+  mechanisms do not cross the boundary — the broker holds no child handles (shm
+  pipes, debug events, the private desktop and the clipboard become RDP
+  redirection), a `.wsb` mapped folder is the only policy surface (read-only maps
+  give read-only, deny only outside mapped shares, no enumerate), and network is an
+  all-or-nothing guest firewall. The honest shape is a deployment mode: map the exe,
+  hook, helpers and policy read-only, then run sbbroker as the guest's broker, with
+  the host only starting and stopping the VM. Costs: virtualization (Hyper-V, which
+  conflicts with other hypervisors), a feature enable plus reboot, seconds of boot
+  per sandbox, best-effort teardown, one VM per logon. This host has it enabled
+  (`WindowsSandbox.exe`, `HvHost`/`vmcompute` running).
+- **WFP**: not a file backend but a *network* axis (`fwpuclnt.dll`,
+  `FWPM_LAYER_ALE_AUTH_CONNECT`). The worker token is a restricted token with no
+  package SID (`token.rs`), so the natural scoping key `ALE_PACKAGE_ID` only exists
+  under `psec`, where the PSEC AppContainer supplies it; otherwise filters key on the
+  image path (`ALE_APP_ID`). It needs admin for the engine, a dynamic session owned
+  by the broker so teardown survives a crash, and DNS is the hard part (address
+  rules first). Fits later as a `--net` dimension beside `psec`, not as a backend.
+
 ## 8. Child spawn
 
 Two shapes, one sequence. `CreateProcessInternalW` (kernelbase — what every `CreateProcess*`
