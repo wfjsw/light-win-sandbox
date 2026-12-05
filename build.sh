@@ -16,4 +16,7 @@ if [ ! -f target/release/sbxpatch32.exe ]; then
     'C:\Windows\System32\cmd.exe' /c "tools\patch32\build.bat"
 fi
 'C:\Windows\System32\cmd.exe' /c "tools\early\build.bat"
-echo "built sbbroker.exe + sbbroker_hook{,_32}.dll + sbxpatch32.exe + sbbroker_early.dll"
+mkdir -p ../_probe
+cp -f target/release/sbbroker.dll ../_probe/
+'C:\Windows\System32\cmd.exe' /c "tools\apitest\build.bat"
+echo "built sbbroker.exe + sbbroker_hook{,_32}.dll + sbxpatch32.exe + sbbroker_early.dll + sbbroker.dll/apitest.exe"

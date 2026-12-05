@@ -35,11 +35,12 @@ CROOT=/mnt/c
 [ -d "$CROOT" ] || CROOT=/c
 TASKKILL=$CROOT/Windows/System32/taskkill.exe
 TASKLIST=$CROOT/Windows/System32/tasklist.exe
+WHOAMI=$CROOT/Windows/System32/whoami.exe
 ICACLS=$CROOT/Windows/System32/icacls.exe
 PUB_UNIX=$CROOT/Users/Public
 
 # The case list lives up here so `--list` works before any profile probing.
-CASES='chain gate early psec net reg ceiling storm kill bigframe ringstorm sbxbogus bypass filecreate regcreate objrules levels joblimits dll win32 win32_loop natex natex_ex natex_bogus natex32 cross64_32 cross32_64 cross32_32 attr32 reg32 console gui desk purge keep cpwnull'
+CASES='chain gate early psec net reg ceiling storm kill bigframe ringstorm sbxbogus bypass filecreate regcreate objrules levels joblimits dll win32 win32_loop natex natex_ex natex_bogus natex32 cross64_32 cross32_64 cross32_32 attr32 reg32 console gui desk purge keep cpwnull netwfp api'
 usage() {
   cat <<EOF
 usage: bash tests/run.sh [case ...]
@@ -215,7 +216,7 @@ run_net() { # run with network gating (`--net`); assertions read the broker log
   pol "$policy" > "$WORK_UNIX/policy.txt"
   : > "$BIN_LOG"
   FORKTEST_LOG="$LOG_WIN/forktest.log" KILLTEST_LOG="$LOG_WIN/killtest.log" \
-    timeout -k 5 30 "$BIN" --keep --net --policy "$WORK_WIN/policy.txt" --cwd 'C:\Windows\System32' "$@" 2>/dev/null
+    timeout -k 5 30 "$BIN" --keep --net-mode api --policy "$WORK_WIN/policy.txt" --cwd 'C:\Windows\System32' "$@" 2>/dev/null
 }
 
 run_err() { # like run, but keeps stderr: the broker reports its own pid there
@@ -422,6 +423,52 @@ $allow" "$PROBE/netmain.exe" get www.google.com; cat "$CASE_OUT"; echo "rc=$?")
 $allow" "$PROBE/netmain.exe" conn 127.0.0.1 1; cat "$CASE_OUT"; echo "rc=$?")
   printf '%s' "$out" | grep -q 'err=10061' && ! grep -qa '\[n\].*127.0.0.1' "$BIN_LOG" \
     && ok 'net: loopback bypasses the broker' || bad net "$out"
+}
+
+run_wfp() { # run with kernel gating (`--net-mode wfp`); broker log is the trace
+  local policy="$1"; shift
+  pol "$policy" > "$WORK_UNIX/policy.txt"
+  : > "$BIN_LOG"
+  FORKTEST_LOG="$LOG_WIN/forktest.log" KILLTEST_LOG="$LOG_WIN/killtest.log" \
+    timeout -k 5 30 "$BIN" --keep --net-mode wfp --policy "$WORK_WIN/policy.txt" --cwd 'C:\Windows\System32' "$@" 2>&1
+}
+
+case_netwfp() {
+  if ! "$WHOAMI" /priv 2>/dev/null | grep -qi SeCreateTokenPrivilege; then
+    printf 'SKIP netwfp: WFP needs an elevated token (SeCreateTokenPrivilege)\n'
+    return
+  fi
+  local out
+
+  out=$(cap run_wfp 'net default deny
+net localhost allow' "$PROBE/netmain.exe" get localhost; cat "$CASE_OUT"; echo "rc=$?")
+  printf '%s' "$out" | grep -q 'get rc=0' \
+    && ok 'netwfp: loopback/DNS allowed by the kernel' || bad netwfp "$out"
+
+  out=$(cap run_wfp 'net default deny' "$PROBE/netmain.exe" conn 1.1.1.1 443; cat "$CASE_OUT"; echo "rc=$?")
+  printf '%s' "$out" | grep -Eq 'err=(10061|10051|10013)' \
+    && ok 'netwfp: IPv4 blocked by the kernel' || bad netwfp "$out"
+
+  out=$(SBX_NO_SYSTEM=1 cap run_wfp 'net default deny' "$PROBE/netmain.exe" conn 1.1.1.1 443; cat "$CASE_OUT"; echo "rc=$?")
+  printf '%s' "$out" | grep -qi 'elevat\|system token' && printf '%s' "$out" | grep -q 'rc=[1-9]' \
+    && ok 'netwfp: fails closed without a system token' || bad netwfp "$out"
+}
+
+case_api() {
+  if [ ! -f "$PROBE/apitest.exe" ]; then
+    printf 'SKIP api: no _probe/apitest.exe (tools/apitest/build.bat)\n'
+    return
+  fi
+  if [ ! -f "$PROBE/sbbroker.dll" ]; then
+    printf 'SKIP api: no _probe/sbbroker.dll (build.sh stages it)\n'
+    return
+  fi
+  local elev=0 out
+  "$WHOAMI" /priv 2>/dev/null | grep -qi SeCreateTokenPrivilege && elev=1
+  cap env SBX_BROKER="$(cygpath -w "$PWD/target/release/sbbroker.exe")" "$PROBE/apitest.exe" "$PROBE_BS\\netmain.exe" "$PROBE_BS" "$elev"
+  out=$(cat "$CASE_OUT")
+  printf '%s' "$out" | grep -q 'RESULT PASS' \
+    && ok "api: start/wait/close over the DLL (elevated=$elev)" || bad api "$out"
 }
 
 case_reg() {

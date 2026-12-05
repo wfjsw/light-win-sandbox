@@ -33,7 +33,9 @@
 
 mod acl;
 mod early;
+mod api;
 mod psec;
+mod wfp;
 mod objects;
 mod paths;
 mod rules;
@@ -96,12 +98,56 @@ impl Backend {
     }
 }
 
+/// Network enforcement: the in-process socket stubs (policy by name/address),
+/// kernel WFP filters keyed on the worker's token, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetMode {
+    Off,
+    /// Socket stubs only.
+    Api,
+    /// Kernel filters only; no names.
+    Wfp,
+    /// Both: the kernel blocks, the stubs add names on top.
+    Both,
+}
+
+impl NetMode {
+    fn parse(s: &str) -> Result<Self, Error> {
+        match s {
+            "off" | "0" => Ok(Self::Off),
+            "api" | "hook" | "1" => Ok(Self::Api),
+            "wfp" => Ok(Self::Wfp),
+            "both" | "2" => Ok(Self::Both),
+            _ => Err(format!("bad net mode: {s} (off|api|wfp|both)").into()),
+        }
+    }
+    /// Socket stubs are attached.
+    pub fn hook(self) -> bool {
+        matches!(self, NetMode::Api | NetMode::Both)
+    }
+    /// Kernel filters are installed.
+    pub fn wfp(self) -> bool {
+        matches!(self, NetMode::Wfp | NetMode::Both)
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            NetMode::Off => "off",
+            NetMode::Api => "api",
+            NetMode::Wfp => "wfp",
+            NetMode::Both => "both",
+        }
+    }
+}
+
 pub struct Shared {
     pub token: HANDLE,
     /// Backend chosen for launches (`broker` or `psec`).
     pub backend: Backend,
-    /// Network gating (`--net`).
-    pub net: bool,
+    /// Network enforcement (`--net` / `--net-mode`).
+    pub net: NetMode,
+    /// Kernel filter set; `Some` only when the mode asked for WFP. Dropped with
+    /// the broker, which is also the filter teardown.
+    pub wfp: Mutex<Option<wfp::Gate>>,
     pub job: HANDLE,
     pub dll: String,
     /// 32-bit hook for WOW64 children; empty when not built.
@@ -158,6 +204,8 @@ extern "system" {
     fn MsgWaitForMultipleObjects(count: u32, handles: *const HANDLE, wait_all: i32,
         millis: u32, mask: u32) -> u32;
     fn CloseHandle(h: HANDLE) -> i32;
+    fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *mut std::ffi::c_void, disposition: u32, flags: u32, template: HANDLE) -> HANDLE;
+    fn WriteFile(h: HANDLE, buf: *const std::ffi::c_void, len: u32, wrote: *mut u32, ov: *mut std::ffi::c_void) -> i32;
 }
 
 const INFINITE: u32 = 0xFFFF_FFFF;
@@ -183,6 +231,10 @@ pub struct Config {
     pub dll: Option<PathBuf>,
     /// Policy file; `None` bootstraps `policy.txt` next to the broker once.
     pub policy: Option<PathBuf>,
+    /// Job spec file (`SbxStartW` and `--spec`).
+    pub spec: Option<PathBuf>,
+    /// Control-pipe name the start outcome is written to.
+    pub ctl: Option<String>,
     /// Hook log path; `None` writes `hook.log` in the work directory.
     pub hit_log: Option<String>,
     /// Run the worker through `cmd.exe` under a shell and dump the token.
@@ -193,8 +245,8 @@ pub struct Config {
     pub level: token::Level,
     /// Kernel-side enforcement (`psec`) or broker-only (default).
     pub backend: Backend,
-    /// Gate socket targets and name lookups through the broker (`--net`).
-    pub net: bool,
+    /// Network enforcement (`--net` / `--net-mode`).
+    pub net: NetMode,
     /// Job `ActiveProcessLimit`, 0 = no cap.
     pub job_procs: u32,
     /// Job process and job memory cap in MB, 0 = no cap.
@@ -230,13 +282,15 @@ impl Default for Config {
             cwd: String::from("C:\\Windows\\System32"),
             dll: None,
             policy: None,
+            spec: None,
+            ctl: None,
             hit_log: None,
             probe: false,
             plain: false,
             // The restricted ladder is the default: no profile and no DACL write.
             level: token::Level::Restricted,
             backend: Backend::Broker,
-            net: false,
+            net: NetMode::Off,
             job_procs: 0,
             job_mem_mb: 0,
             job_prio: 0x4000, // below normal
@@ -315,11 +369,20 @@ fn parse_argv(argv: &[String]) -> Result<Config, Error> {
     let mut cwd = String::from("C:\\Windows\\System32");
     let mut dll = None;
     let mut policy = None;
+    let mut spec = None;
+    let mut ctl = None;
+    let mut cwd_set = false;
+    let mut level_set = false;
+    let mut net_set = std::env::var_os("SBX_NET").is_some();
     let mut hit_log = None;
     let mut probe = false;
     let mut plain = false;
     let mut level = token::Level::Restricted;
-    let mut net = std::env::var_os("SBX_NET").is_some();
+    let mut net = match std::env::var("SBX_NET") {
+        Ok(v) if !v.is_empty() && v != "1" => NetMode::parse(&v)?,
+        Ok(_) => NetMode::Both,
+        Err(_) => NetMode::Off,
+    };
     let mut backend = match std::env::var("SBX_BACKEND") {
         Ok(v) => Backend::parse(&v)?,
         Err(_) => Backend::Broker,
@@ -362,18 +425,34 @@ fn parse_argv(argv: &[String]) -> Result<Config, Error> {
         match arg.as_str() {
             "--" => after_dash = true,
             "--dll" => dll = Some(PathBuf::from(value(argv, &mut i, "--dll")?)),
-            "--cwd" => cwd = value(argv, &mut i, "--cwd")?.clone(),
+            "--cwd" => {
+                cwd = value(argv, &mut i, "--cwd")?.clone();
+                cwd_set = true;
+            }
             "--policy" => policy = Some(PathBuf::from(value(argv, &mut i, "--policy")?)),
+            "--spec" => spec = Some(PathBuf::from(value(argv, &mut i, "--spec")?)),
+            "--ctl" => ctl = Some(value(argv, &mut i, "--ctl")?.clone()),
             "--hit-log" => hit_log = Some(value(argv, &mut i, "--hit-log")?.clone()),
             "--keep" => keep = true,
             "--probe" => probe = true,
             "--plain" => {
                 plain = true;
                 level = token::Level::None;
+                level_set = true;
             }
-            "--level" => level = token::Level::parse(value(argv, &mut i, "--level")?)?,
+            "--level" => {
+                level = token::Level::parse(value(argv, &mut i, "--level")?)?;
+                level_set = true;
+            }
             "--backend" => backend = Backend::parse(value(argv, &mut i, "--backend")?)?,
-            "--net" => net = true,
+            "--net" => {
+                net = NetMode::Both;
+                net_set = true;
+            }
+            "--net-mode" => {
+                net = NetMode::parse(value(argv, &mut i, "--net-mode")?)?;
+                net_set = true;
+            }
             "--nojob" => no_job = true,
             "--job-procs" => job_procs = value(argv, &mut i, "--job-procs")?.parse().map_err(|_| "bad --job-procs")?,
             "--job-mem" => job_mem_mb = value(argv, &mut i, "--job-mem")?.parse().map_err(|_| "bad --job-mem")?,
@@ -397,12 +476,38 @@ fn parse_argv(argv: &[String]) -> Result<Config, Error> {
         i += 1;
     }
 
+    if let Some(path) = &spec {
+        let base = path.parent().unwrap_or(std::path::Path::new("."));
+        let text = std::fs::read_to_string(path).map_err(|e| format!("spec {path:?}: {e}"))?;
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else { continue };
+            let value = value.trim();
+            match key.trim() {
+                "app" if app.is_none() => app = Some(value.to_string()),
+                "args" if app.is_none() => {
+                    app_args = value.split(' ').filter(|s| !s.is_empty()).map(str::to_string).collect()
+                }
+                "cwd" if !cwd_set && !value.is_empty() => cwd = value.to_string(),
+                "level" if !level_set && !value.is_empty() => level = token::Level::parse(value)?,
+                "net" if !net_set && !value.is_empty() => net = NetMode::parse(value)?,
+                "policy" if policy.is_none() && !value.is_empty() => {
+                    let p = std::path::Path::new(value);
+                    policy = Some(if p.is_absolute() { p.to_path_buf() } else { base.join(p) });
+                }
+                "keep" => keep = true,
+                _ => {}
+            }
+        }
+    }
+
     Ok(Config {
         app: app.ok_or("missing app")?,
         app_args,
         cwd,
         dll,
         policy,
+        spec,
+        ctl,
         hit_log,
         probe,
         plain,
@@ -482,12 +587,46 @@ fn cmdline_for(app: &str, args: &[String]) -> String {
 ///
 /// Returns the broker.s exit code (`0`). The stage and work directories are purged on
 /// the error path as well unless [`Config::keep`] is set.
+/// Worker pid for the control pipe (0 until a child exists).
+static CTL_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Public entry. The control pipe (when asked) reports `OK <pid>` or `ERR <code>
+/// <text>` for `SbxStartW`; the CLI simply ignores it.
 pub fn run(config: Config) -> Result<i32, Error> {
+    let ctl = config.ctl.clone();
+    let outcome = run_inner(config);
+    if let Some(name) = ctl {
+        let line = match &outcome {
+            Ok(_) => format!("OK {}", CTL_PID.load(std::sync::atomic::Ordering::SeqCst)),
+            Err(e) => format!("ERR 1 {e}"),
+        };
+        report_ctl(&name, &line);
+    }
+    outcome
+}
+
+fn report_ctl(name: &str, line: &str) {
+    let path: Vec<u16> = format!("\\\\.\\pipe\\{name}").encode_utf16().chain(std::iter::once(0)).collect();
+    let h = unsafe {
+        CreateFileW(path.as_ptr(), 0x4000_0000, 0, std::ptr::null_mut(), 3, 0, std::ptr::null_mut())
+    };
+    if h.is_null() || h as isize == -1 {
+        return;
+    }
+    let mut wrote = 0u32;
+    // UTF-16LE: the API client reads the pipe as WCHAR.
+    let mut text: Vec<u16> = line.encode_utf16().collect();
+    text.push(b'\n' as u16);
+    unsafe { WriteFile(h, text.as_ptr() as *const std::ffi::c_void, (text.len() * 2) as u32, &mut wrote, std::ptr::null_mut()) };
+    unsafe { CloseHandle(h) };
+}
+
+fn run_inner(config: Config) -> Result<i32, Error> {
     KEEP_DIRS.store(false, Ordering::SeqCst);
     // The statics outlive one call; a second `run` in the same process must not
     // inherit — and then purge — the directories the first one recorded.
     PURGE_DIRS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    match run_inner(&config) {
+    match run_body(&config) {
         Ok(()) => Ok(0),
         Err(e) => {
             if !KEEP_DIRS.load(Ordering::SeqCst) {
@@ -500,7 +639,7 @@ pub fn run(config: Config) -> Result<i32, Error> {
     }
 }
 
-fn run_inner(config: &Config) -> Result<(), Error> {
+fn run_body(config: &Config) -> Result<(), Error> {
     let t_start = std::time::Instant::now();
     let args = config;
     macro_rules! stage { ($n:expr) => { if std::env::var("SBX_PROXY_AT").map(|v| v == $n).unwrap_or(false) { if let Some(w) = gui::create_proxy() { eprintln!("[bisect] stage {} ok {w:p}", $n); unsafe { gui::destroy_proxy(w) }; } else { eprintln!("[bisect] stage {} failed", $n); } } }; }
@@ -529,7 +668,23 @@ fn run_inner(config: &Config) -> Result<(), Error> {
     let restricted_sid = args.level.grant_sid("S-1-0-0");
     eprintln!("[main] level={} keep={} restricted_sid={restricted_sid}", args.level.name(), args.keep);
     let dump_it = std::env::var("SBX_DUMP").is_ok();
-    let token: HANDLE = token::token_for_level(args.level)?;
+    // WFP needs the per-run group on the token *and* the filters before any
+    // thread runs: both are gated here, and either failure stops the launch.
+    let (token, wfp_gate) = if args.net.wfp() {
+        let (token, group, text) = token::token_with_net_group(args.level)?;
+        let addr_rules: Vec<(String, Option<u16>, bool)> = rules
+            .net_addr_rules()
+            .into_iter()
+            .map(|(host, port, action)| (host, port, !matches!(action, rules::Action::Deny)))
+            .collect();
+        let deny_all = rules.default_net == rules::Action::Deny;
+        let gate = wfp::Gate::open(&group, &text, deny_all, &addr_rules)
+            .map_err(|e| format!("net wfp: {e}"))?;
+        eprintln!("[main] net={} wfp group={text} rules={}", args.net.name(), addr_rules.len());
+        (token, Some(gate))
+    } else {
+        (token::token_for_level(args.level)?, None)
+    };
     stage!("3");
     if dump_it {
         token::dump(token);
@@ -668,6 +823,7 @@ fn run_inner(config: &Config) -> Result<(), Error> {
         token,
         backend: args.backend,
         net: args.net,
+        wfp: Mutex::new(wfp_gate),
         job,
         dll: staged.to_string_lossy().into_owned(),
         dll32: staged32.clone(),
@@ -937,6 +1093,7 @@ fn spawn_worker(shared: &Arc<Shared>, app: &str, cmdline: &str, cwd: &str) -> Re
         psec_env.as_ref().map(|e| e.0),
     )?;
     eprintln!("[main] spawned pid={}", spawned.pid);
+    CTL_PID.store(spawned.pid, std::sync::atomic::Ordering::SeqCst);
 
     // The broker's own lease on the worker: the session keeps the original and
     // closes it with its own teardown, and waiting on a value somebody else closed

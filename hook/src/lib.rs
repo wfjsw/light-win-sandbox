@@ -691,6 +691,8 @@ extern "system" {
 extern "system" {
     fn GetTickCount64() -> u64;
     fn LoadLibraryW(path: *const u16) -> *mut c_void;
+    fn GetProcessHeap() -> *mut c_void;
+    fn HeapAlloc(heap: *mut c_void, flags: u32, bytes: usize) -> *mut c_void;
 }
 
 
@@ -798,10 +800,11 @@ unsafe fn service_port_a(p: *const u8) -> u16 {
 }
 
 /// `Some((allow, rule_port))`; `None` = the broker could not answer (deny).
-fn decide(kind: u32, value: &str, port: u16) -> Option<(bool, u16)> {
-    protocol::client::net(kind, value, port)
-        .ok()
-        .map(|r| (r.action == protocol::ACT_ALLOW, r.port as u16))
+fn decide(kind: u32, value: &str, port: u16) -> Option<(bool, u16, Vec<String>)> {
+    protocol::client::net(kind, value, port).ok().map(|r| {
+        let addrs = r.addrs.split('\n').filter(|a| !a.is_empty()).map(str::to_string).collect();
+        (r.action == protocol::ACT_ALLOW, r.port as u16, addrs)
+    })
 }
 
 fn allow_target(v6: bool, ip: &str, port: u16) -> bool {
@@ -809,7 +812,7 @@ fn allow_target(v6: bool, ip: &str, port: u16) -> bool {
         return true;
     }
     match decide(protocol::OPEN_NET_ADDR, ip, port) {
-        Some((true, rule_port)) => {
+        Some((true, rule_port, _)) => {
             remember(ip, rule_port);
             true
         }
@@ -840,6 +843,46 @@ unsafe fn remember_addrs(mut p: *mut AddrInfo, rule_port: u16) {
         p = (*p).next;
         n += 1;
     }
+}
+
+const EAI_FAIL: i32 = 11003;
+
+/// Minimal `addrinfo` chain for addresses the broker resolved. `FreeAddrInfoW`
+/// frees with `HeapFree(GetProcessHeap(), ...)`, so these allocations match.
+unsafe fn synth_addrs(addrs: &[String], port: u16, out: *mut *mut AddrInfo) -> i32 {
+    if out.is_null() {
+        return EAI_FAIL;
+    }
+    let heap = GetProcessHeap();
+    let mut head: *mut AddrInfo = std::ptr::null_mut();
+    let mut tail: *mut AddrInfo = std::ptr::null_mut();
+    for addr in addrs {
+        let Ok(ip) = addr.parse::<std::net::Ipv4Addr>() else { continue };
+        let node = HeapAlloc(heap, 8 /* zeroed */, std::mem::size_of::<AddrInfo>()) as *mut AddrInfo;
+        let sa = HeapAlloc(heap, 8, 16) as *mut u8;
+        if node.is_null() || sa.is_null() {
+            break;
+        }
+        (*node).family = 2;
+        (*node).socktype = 1;
+        (*node).protocol = 6;
+        (*node).addrlen = 16;
+        (*node).addr = sa;
+        (sa as *mut u16).write_unaligned(2);
+        (sa.add(2) as *mut u16).write_unaligned(u16::to_be(port));
+        std::ptr::copy_nonoverlapping(ip.octets().as_ptr(), sa.add(4), 4);
+        if tail.is_null() {
+            head = node;
+        } else {
+            (*tail).next = node;
+        }
+        tail = node;
+    }
+    if head.is_null() {
+        return EAI_FAIL;
+    }
+    *out = head;
+    0
 }
 
 /// `DNS_RECORD` head: the union with the address data sits behind the header.
@@ -948,9 +991,9 @@ unsafe extern "system" fn stub_wsa_sendto(
 }
 
 /// One name lookup verdict; `Err` carries the code the caller returns.
-unsafe fn name_verdict(host: &str, port: u16) -> Result<(bool, u16), i32> {
+unsafe fn name_verdict(host: &str, port: u16) -> Result<(bool, u16, Vec<String>), i32> {
     if host.parse::<std::net::IpAddr>().is_ok() {
-        return Ok((true, 0));
+        return Ok((true, 0, Vec::new()));
     }
     match decide(protocol::OPEN_NET_NAME, host, port) {
         Some(v) => Ok(v),
@@ -975,14 +1018,21 @@ unsafe extern "system" fn stub_gai_w(
     let verdict = name_verdict(&host, service_port(service));
     leave();
     match verdict {
-        Ok((true, rule_port)) => {
-            let rc = orig(node, service, hints, out);
-            if rc == 0 && !out.is_null() {
-                remember_addrs(*out, rule_port);
+        Ok((true, rule_port, addrs)) => {
+            for a in &addrs {
+                remember(a, rule_port);
+            }
+            let mut rc = orig(node, service, hints, out);
+            if rc == 0 {
+                if !out.is_null() {
+                    remember_addrs(*out, rule_port);
+                }
+            } else if !addrs.is_empty() {
+                rc = synth_addrs(&addrs, service_port(service), out);
             }
             rc
         }
-        Ok((false, _)) => EAI_NONAME,
+        Ok((false, _, _)) => EAI_NONAME,
         Err(code) => code,
     }
 }
@@ -1004,21 +1054,28 @@ unsafe extern "system" fn stub_gai(
     let verdict = name_verdict(&host, service_port_a(service));
     leave();
     match verdict {
-        Ok((true, rule_port)) => {
-            let rc = orig(node, service, hints, out);
-            if rc == 0 && !out.is_null() {
-                remember_addrs(*out, rule_port);
+        Ok((true, rule_port, addrs)) => {
+            for a in &addrs {
+                remember(a, rule_port);
+            }
+            let mut rc = orig(node, service, hints, out);
+            if rc == 0 {
+                if !out.is_null() {
+                    remember_addrs(*out, rule_port);
+                }
+            } else if !addrs.is_empty() {
+                rc = synth_addrs(&addrs, service_port_a(service), out);
             }
             rc
         }
-        Ok((false, _)) => EAI_NONAME,
+        Ok((false, _, _)) => EAI_NONAME,
         Err(code) => code,
     }
 }
 
-unsafe fn dns_verdict(host: &str) -> Result<(bool, u16), i32> {
+unsafe fn dns_verdict(host: &str) -> Result<(bool, u16, Vec<String>), i32> {
     if host.parse::<std::net::IpAddr>().is_ok() {
-        return Ok((true, 0));
+        return Ok((true, 0, Vec::new()));
     }
     match decide(protocol::OPEN_NET_NAME, host, 0) {
         Some(v) => Ok(v),
@@ -1046,14 +1103,17 @@ unsafe extern "system" fn stub_dns_w(
     let verdict = dns_verdict(&host);
     leave();
     match verdict {
-        Ok((true, rule_port)) => {
+        Ok((true, rule_port, addrs)) => {
+            for a in &addrs {
+                remember(a, rule_port);
+            }
             let rc = orig(name, qtype, options, servers, out, extra);
             if rc == 0 && !out.is_null() {
                 remember_dns(*out as *mut u8, rule_port);
             }
             rc
         }
-        Ok((false, _)) => DNS_ERROR_RCODE_NAME_ERROR,
+        Ok((false, _, _)) => DNS_ERROR_RCODE_NAME_ERROR,
         Err(code) => code,
     }
 }
@@ -1078,14 +1138,17 @@ unsafe extern "system" fn stub_dns_a(
     let verdict = dns_verdict(&host);
     leave();
     match verdict {
-        Ok((true, rule_port)) => {
+        Ok((true, rule_port, addrs)) => {
+            for a in &addrs {
+                remember(a, rule_port);
+            }
             let rc = orig(name, qtype, options, servers, out, extra);
             if rc == 0 && !out.is_null() {
                 remember_dns(*out as *mut u8, rule_port);
             }
             rc
         }
-        Ok((false, _)) => DNS_ERROR_RCODE_NAME_ERROR,
+        Ok((false, _, _)) => DNS_ERROR_RCODE_NAME_ERROR,
         Err(code) => code,
     }
 }
@@ -1110,14 +1173,17 @@ unsafe extern "system" fn stub_dns_utf8(
     let verdict = dns_verdict(&host);
     leave();
     match verdict {
-        Ok((true, rule_port)) => {
+        Ok((true, rule_port, addrs)) => {
+            for a in &addrs {
+                remember(a, rule_port);
+            }
             let rc = orig(name, qtype, options, servers, out, extra);
             if rc == 0 && !out.is_null() {
                 remember_dns(*out as *mut u8, rule_port);
             }
             rc
         }
-        Ok((false, _)) => DNS_ERROR_RCODE_NAME_ERROR,
+        Ok((false, _, _)) => DNS_ERROR_RCODE_NAME_ERROR,
         Err(code) => code,
     }
 }

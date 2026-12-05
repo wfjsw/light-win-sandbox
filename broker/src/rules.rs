@@ -277,6 +277,20 @@ reg   \\REGISTRY\\USER\\*         allow
         (self.default_net, 0)
     }
 
+    /// Address rules as `(host, port, action)`, for the WFP translation. Only
+    /// literal addresses can be enforced in the kernel; name rules stay a hook
+    /// concern.
+    pub fn net_addr_rules(&self) -> Vec<(String, Option<u16>, Action)> {
+        self.rules
+            .iter()
+            .filter(|rule| rule.kind == protocol::OPEN_NET_ADDR)
+            .map(|rule| {
+                let (host, port) = split_net(&rule.pattern);
+                (host.to_string(), port, rule.action)
+            })
+            .collect()
+    }
+
     /// True when some `allow` rule for this kind names a descendant of `path`.
     fn reaches_allow(&self, kind: u32, path: &str) -> bool {
         let path = path.trim_end_matches('\\');

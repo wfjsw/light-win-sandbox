@@ -77,7 +77,7 @@ pub struct Pending {
     dll: String,
     dll32: String,
     rules: String,
-    net: bool,
+    net: crate::NetMode,
     bind: mpsc::Sender<(u32, usize, crate::shm::Chan, bool)>,
     armed: mpsc::Receiver<bool>,
     /// Staged early module, empty when not built.
@@ -104,7 +104,7 @@ impl Pending {
         if is32 && self.dll32.is_empty() {
             return Err("32-bit hook missing: sbbroker_hook32.dll".into());
         }
-        let chan = crate::shm::build(process, &self.rules, !self.native, self.net)?;
+        let chan = crate::shm::build(process, &self.rules, !self.native, self.net.hook())?;
         let early = self.early.clone();
         // Fatal, not `unwrap_or(0)`: the patch below writes into the image.
         let image = if self.image != 0 { self.image } else { crate::spawn::image_base_checked(process)? };
@@ -181,6 +181,57 @@ impl Pending {
     pub fn detach(&mut self) {
         self.join.take();
     }
+}
+
+/// `addrinfo` layout, shared by the resolver below.
+#[repr(C)]
+struct AddrInfo {
+    flags: i32,
+    family: i32,
+    socktype: i32,
+    protocol: i32,
+    addrlen: usize,
+    canon: *mut c_void,
+    addr: *const u8,
+    next: *mut AddrInfo,
+}
+
+/// IPv4 addresses for `host`, resolved with the broker's own token. The worker's
+/// resolver can be denied inside the sandbox; the kernel needs addresses anyway.
+fn resolve(host: &str) -> Vec<String> {
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAStartup(v: u16, data: *mut c_void) -> i32;
+        fn GetAddrInfoW(node: *const u16, service: *const u16, hints: *const c_void, out: *mut *mut AddrInfo) -> i32;
+        fn FreeAddrInfoW(p: *mut AddrInfo);
+    }
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| unsafe {
+        let mut d = [0u8; 512];
+        WSAStartup(0x0202, d.as_mut_ptr() as *mut c_void);
+    });
+    let mut out: Vec<String> = Vec::new();
+    let name: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut res: *mut AddrInfo = std::ptr::null_mut();
+    let rc = unsafe { GetAddrInfoW(name.as_ptr(), std::ptr::null(), std::ptr::null(), &mut res) };
+    if rc != 0 || res.is_null() {
+        return out;
+    }
+    let mut p = res;
+    while !p.is_null() && out.len() < 16 {
+        let a = unsafe { &*p };
+        if a.family == 2 && !a.addr.is_null() {
+            let mut o = [0u8; 4];
+            unsafe { std::ptr::copy_nonoverlapping(a.addr.add(4), o.as_mut_ptr(), 4) };
+            let ip = std::net::Ipv4Addr::from(o).to_string();
+            if !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+        p = a.next;
+    }
+    unsafe { FreeAddrInfoW(res) };
+    out
 }
 
 impl Drop for Pending {
@@ -533,7 +584,7 @@ impl<'a> Session<'a> {
             protocol::OPEN_NET_ADDR => "addr",
             _ => {
                 self.shared.log(&format!("[n] DENY (bad kind {}) {:?}", req.kind, req.value));
-                return Ok(protocol::NetRep { action: protocol::ACT_DENY, port: 0 }.encode());
+                return Ok(protocol::NetRep { action: protocol::ACT_DENY, port: 0, addrs: String::new() }.encode());
             }
         };
         let (action, port) = self
@@ -545,13 +596,24 @@ impl<'a> Session<'a> {
         // `pass` cannot widen a socket; it is only another "yes".
         let allow = !matches!(action, crate::rules::Action::Deny);
         let action = if allow { protocol::ACT_ALLOW } else { protocol::ACT_DENY };
+        // Kernel side: an allowed *name* has no WFP form of its own, so its
+        // addresses are admitted explicitly and handed back for the hook.
+        let mut addrs = Vec::new();
+        if allow && req.kind == protocol::OPEN_NET_NAME && self.shared.net.wfp() {
+            addrs = resolve(&req.value);
+            if !addrs.is_empty() {
+                if let Some(gate) = self.shared.wfp.lock().unwrap().as_ref() {
+                    gate.allow_addrs(&addrs, req.port as u16);
+                }
+            }
+        }
         self.shared.log(&format!(
             "[n] {} {kind} {:?}:{}",
             if allow { "allow" } else { "DENY" },
             req.value,
             req.port
         ));
-        Ok(protocol::NetRep { action, port: port as u32 }.encode())
+        Ok(protocol::NetRep { action, port: port as u32, addrs: addrs.join("\n") }.encode())
     }
 
     /// The failure answer for a frame this server could not serve (garbled body,
@@ -602,7 +664,7 @@ impl<'a> Session<'a> {
                 pid: 0,
             }
             .encode(),
-            Kind::Net => protocol::NetRep { action: protocol::ACT_DENY, port: 0 }.encode(),
+            Kind::Net => protocol::NetRep { action: protocol::ACT_DENY, port: 0, addrs: String::new() }.encode(),
             _ => return None,
         })
     }

@@ -12,6 +12,8 @@ path = "src/main.rs"
 # path build.sh and the tests use — stays what it was.
 [lib]
 name = "sbbroker"
+# The API: apps start isolated children through `sbbroker.dll`.
+crate-type = ["rlib", "cdylib"]
 path = "src/lib.rs"
 
 [dependencies]
@@ -19,3 +21,4 @@ protocol = { workspace = true }
 detours-sys = { workspace = true }
 winapi = "0.3.9"
 flatbuffers = "25"
+windows-sys = { version = "0.59", features = ["Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Foundation", "Win32_Security", "Win32_System_Rpc"] }

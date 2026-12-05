@@ -771,6 +771,30 @@ like the file stubs: the broker decides, in-process hooks only carry the verdict
   `localhost`; external names additionally need the sandbox's DNS path, which
   fails here even with no hooks installed (separate, pre-existing).
 
+### 7.7 App-facing API (`sbbroker.dll`)
+
+Apps embed the broker through `include/sbbroker.h` and `sbbroker.dll`:
+`SbxStartW` / `SbxWait` / `SbxClose`. `sbbroker.exe --spec` and `--ctl` are the
+wire behind it; both paths end in the same `run(Config)`, so the CLI, the DLL and
+the `SBX_*` environment variables differ only in how a `Config` is filled.
+
+- `SbxStartW` writes the caller's spec (app, args, cwd, level, net, policy) to a
+  job directory under `%TEMP%`, starts the broker with `--spec` and a control
+  pipe, and answers only once the broker did: `OK <pid>` after the policy and
+  every gate passed, `ERR <code> <text>` otherwise. A spec field the caller also
+  passed on the command line wins over the file, so a wrapper can override any
+  single field.
+- A failed start leaves nothing running — the broker fails closed before the
+  first spawn — and the API removes the job directory.
+- `SbxWait` waits on the root worker (`ms == 0` waits forever) and returns its
+  exit code; the broker reaps the tree on root exit as it always does.
+  `SbxClose` closes the handle and removes the directory; `SbxJob.dir` is valid
+  until then. Calls are thread-safe.
+- The broker exe resolves from `SBX_BROKER`, else next to the DLL, else next to
+  the host exe (the DLL-dir layout keeps the hook DLLs beside the broker).
+- Levels and net modes are numeric (`SBX_LEVEL_*`, `SBX_NET_*`); `SBX_NET_WFP`
+  and `SBX_NET_BOTH` fail with the gate's elevation error on an unelevated host.
+
 ## 8. Child spawn
 
 Two shapes, one sequence. `CreateProcessInternalW` (kernelbase — what every `CreateProcess*`
@@ -1095,7 +1119,7 @@ is the whole of §8 and §17.
 
 ## 13. Test matrix
 
-`tests/run.sh` automates all 21 cases (`bash tests/run.sh`, or one case by name, `--list` for
+`tests/run.sh` automates all 23 cases (`bash tests/run.sh`, or one case by name, `--list` for
 the names). Every case rewrites the policy file it needs and asserts on the **worker's** output,
 never on the broker's own log — a broker that logs `ALLOW` while the worker still fails is a
 failing case. Cases run **one at a time**, and never from two suites at once: `cleanup()` kills
@@ -1133,6 +1157,8 @@ not be written as a 64-bit value.
 | `purge` | a run must remove its own `sbx-stage-*`/`sbx-work-*` pair and leave none behind |
 | `keep` | the mirror image: with `--keep` both dirs must still exist after the worker exits (they carry `hook.log` and the staged DLL), and the case removes them again |
 | `cpwnull` | `CreateProcessInternalW` called with a `NULL` `lpProcessInformation` (`cpwnull.exe`): the call must succeed and the child must still be adopted, resumed and run — the stub keeps its own `PROCESS_INFORMATION` for that (§8) |
+| `netwfp` | kernel WFP enforcement, `--net-mode wfp` (needs elevation, skips otherwise): loopback/DNS pass, an IPv4 connect is blocked; with `SBX_NO_SYSTEM=1` the broker fails closed without spawning |
+| `api` | the exported DLL (`apitest.exe`): `SbxStartW` returns a pid, `SbxWait` yields 0 for an allowed IPv4 connect and non-zero for a denied one, and (elevated) a WFP start without a system token answers `ERR` and leaves no process; `SBX_BROKER` points at the built broker |
 
 Prerequisites (once): the x86 Detours build, `sbxpatch32.exe`, and the `case_gate` secret
 (`%PUBLIC%\sbxsecret.txt` with the `ALL APPLICATION PACKAGES` ACE removed) — see `tests/README.md`.

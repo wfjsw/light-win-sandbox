@@ -7,6 +7,7 @@ a broker that logs `ALLOW` while the worker still fails is a failing case.
 ```bash
 bash build.sh                  # broker, both hook widths, WOW64 helper, early module
 'C:\Windows\System32\cmd.exe' /c tools\earlytest\build.bat   # early-import probe (once)
+'C:\Windows\System32\cmd.exe' /c tools\apitest\build.bat      # API probe; build.sh stages sbbroker.dll beside it
 bash tests/run.sh              # all cases
 bash tests/run.sh win32        # one case (see `bash tests/run.sh --list`)
 bash tests/run.sh --list       # every case name, one per line
@@ -14,6 +15,11 @@ bash tests/run.sh --list       # every case name, one per line
 
 `run.sh` exits 0 only when every asserted leg passed; it prints `--- N passed, M failed`, the
 sorted list of failed case names, and `no such case:` + usage (exit 2) for an unknown name.
+
+The `api` case drives `_probe/apitest.exe` against `_probe/sbbroker.dll` with
+`SBX_BROKER` pointed at the built broker. `build.sh` stages both files, so a plain
+`cargo build` leaves the case skipping. The `netwfp` case skips on an unelevated
+host; its WFP legs exist for an elevated one.
 
 **Run cases one at a time, and never two suites at once.** `cleanup()` runs before and after
 every case and kills every `sbbroker.exe` *and* every process that has `sbbroker_hook.dll` /

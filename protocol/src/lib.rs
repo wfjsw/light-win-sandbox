@@ -924,15 +924,18 @@ impl NetReq {
 pub struct NetRep {
     pub action: u32,
     pub port: u32,
+    /// Newline-separated IPv4 addresses the broker resolved for an allowed name,
+    /// so the hook can synthesise an answer the sandboxed resolver could not.
+    pub addrs: String,
 }
 
 impl NetRep {
     pub fn encode(&self) -> Vec<u8> {
-        Writer::new().u32(self.action).u32(self.port).finish()
+        Writer::new().u32(self.action).u32(self.port).str(&self.addrs).finish()
     }
     pub fn decode(b: &[u8]) -> Option<NetRep> {
         let mut r = Reader::new(b);
-        Some(NetRep { action: r.u32()?, port: r.u32()? })
+        Some(NetRep { action: r.u32()?, port: r.u32()?, addrs: r.str()? })
     }
 }
 
