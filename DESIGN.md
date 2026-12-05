@@ -742,9 +742,9 @@ like the file stubs: the broker decides, in-process hooks only carry the verdict
 - Fail-closed: unknown subject kinds deny; a dead broker denies the call. A
   `net`-less policy under `--net` therefore blocks everything but loopback.
 - Limits: `ConnectEx` (via `WSAIoctl`) and raw `\Device\Afd` IO bypass the stub;
-  `GetAddrInfoExW` is not hooked. `GetAddrInfoW` inside the worker resolves
-  through the registry-hook path and is flaky on this build, so name rules are
-  tested for the verdict, address rules for end to end.
+  `GetAddrInfoExW` is not hooked. Name allow/deny is proven end to end with
+  `localhost`; external names additionally need the sandbox's DNS path, which
+  fails here even with no hooks installed (separate, pre-existing).
 
 ## 8. Child spawn
 

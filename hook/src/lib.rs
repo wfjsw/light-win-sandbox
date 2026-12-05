@@ -3134,14 +3134,13 @@ unsafe extern "system" fn stub_create_key(
         return pass(orig);
     }
     let a = &*(oa as *const ObjectAttributes);
-    let clsdesc = if _class.is_null() { "null".to_string() } else {
+    let cls = if _class.is_null() || (*_class).buffer.is_null() {
+        String::new()
+    } else {
         let u = &*_class;
-        format!("len={} max={} {:?}", u.length, u.maximum, String::from_utf16_lossy(std::slice::from_raw_parts(u.buffer, (u.length / 2) as usize)))
+        String::from_utf16_lossy(std::slice::from_raw_parts(u.buffer, (u.length / 2) as usize))
     };
-    tel(&format!(
-        "ck cls={clsdesc} acc={access:#x} ti={title_index} oa.len={} oa.attr={:#x} root={:p} sd={:p} qos={:p} cls={:p} disp={:p}",
-        a.length, a.attributes, a.root, a.security_descriptor, a.qos, _class, disposition
-    ));
+    tel(&format!("ck acc={access:#x} attr={:#x} root={:p} cls={cls:?}", a.attributes, a.root));
     let args = OpenArgs {
         kind: protocol::OPEN_KEY,
         access,

@@ -407,6 +407,12 @@ $allow" "$PROBE/netmain.exe" conn 1.1.1.1 443; cat "$CASE_OUT"; echo "rc=$?")
     && ok 'net: listed address allowed' || bad net "$out"
 
   out=$(cap run_net "net default deny
+net localhost allow
+$allow" "$PROBE/netmain.exe" get localhost; cat "$CASE_OUT"; echo "rc=$?")
+  printf '%s' "$out" | grep -q 'get rc=0' && grep -qa '\[n\] allow name "localhost"' "$BIN_LOG" \
+    && ok 'net: listed name allowed' || bad net "$out"
+
+  out=$(cap run_net "net default deny
 net 1.1.1.1:443 allow
 $allow" "$PROBE/netmain.exe" get www.google.com; cat "$CASE_OUT"; echo "rc=$?")
   printf '%s' "$out" | grep -q 'get rc=11001' && grep -qa '\[n\] DENY name "www.google.com"' "$BIN_LOG" \
