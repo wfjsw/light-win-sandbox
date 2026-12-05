@@ -55,6 +55,15 @@ const W2B_TAIL: usize = 0x10;
 const B2W_HEAD: usize = 0x18;
 const B2W_TAIL: usize = 0x20;
 const NONCE_AT: usize = 0x28;
+/// Cross-module worker-side request lock. The injected hook and the early module
+/// share this one reply ring, so exactly one of them may have a request in
+/// flight. The broker end never holds it across a blocking read.
+pub const CHAN_LOCK_AT: usize = 0x30;
+/// Set by the worker once the injected hook's Detours are live. Before that the
+/// early module lets the token decide, so a loading process keeps the very
+/// behaviour it had before early injection existed; policy only governs the
+/// running application.
+pub const ARMED_AT: usize = 0x38;
 
 const WAIT_OBJECT_0: u32 = 0;
 /// Spins before a blocking wait (`recv_timeout`). Tuned by the perfbench probe.
@@ -146,7 +155,30 @@ impl Endpoint {
         self.set_u64_at(W2B_TAIL, 0);
         self.set_u64_at(B2W_HEAD, 0);
         self.set_u64_at(B2W_TAIL, 0);
+        self.set_u64_at(CHAN_LOCK_AT, 0);
+        self.set_u64_at(ARMED_AT, 0);
         unsafe { std::ptr::write_volatile((self.base + MAGIC_AT) as *mut u32, MAGIC) }
+    }
+
+    /// Worker-side cross-module request lock (see `CHAN_LOCK_AT`).
+    pub fn lock_channel(&self) {
+        let p = (self.base + CHAN_LOCK_AT) as *const std::sync::atomic::AtomicU32;
+        while unsafe {
+            (*p).compare_exchange(0, 1, std::sync::atomic::Ordering::Acquire, std::sync::atomic::Ordering::Relaxed)
+        }
+        .is_err()
+        {
+            std::hint::spin_loop();
+        }
+    }
+
+    pub fn set_armed(&self) {
+        self.set_u64_at(ARMED_AT, 1);
+    }
+
+    pub fn unlock_channel(&self) {
+        let p = (self.base + CHAN_LOCK_AT) as *const std::sync::atomic::AtomicU32;
+        unsafe { (*p).store(0, std::sync::atomic::Ordering::Release) };
     }
 
     pub fn magic_ok(&self) -> bool {
@@ -163,6 +195,15 @@ impl Endpoint {
         let tail = self.u64_at(self.their_tail);
         let head = self.u64_at(self.their_head);
         if head == tail {
+            return Ok(false);
+        }
+        // The reader may never be ahead of the writer. When it is, a second
+        // reader already advanced this tail (or a stale count survived): every
+        // future read would take a slot that is still empty, decode garbage and
+        // never see `head == tail` again. The next message lands at `head`, so
+        // that is where a desynced tail belongs.
+        if head.wrapping_sub(tail) > SLOTS as u64 {
+            self.set_u64_at(self.their_tail, head);
             return Ok(false);
         }
         let at = self.slot(self.theirs_off, tail);
@@ -318,6 +359,10 @@ pub struct InitBlock {
     /// holds the loader lock. The broker sets it for every planted block (root
     /// worker and children at any depth); `SbxInit` stays as an idempotent entry.
     pub flags: u64,
+    /// Address of the early module's `SbxEarlyLog`, 0 when the module is not
+    /// mapped. The hook hands it the trace handle after arming so the early
+    /// stubs can record a dead broker (they own those six calls by then).
+    pub early: u64,
 }
 
 /// `InitBlock::flags` bit 0 — see above.

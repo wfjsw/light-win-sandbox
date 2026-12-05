@@ -5,7 +5,8 @@ policy file it needs and asserts on the **worker's** output, never on the broker
 a broker that logs `ALLOW` while the worker still fails is a failing case.
 
 ```bash
-bash build.sh                  # broker, both hook widths, WOW64 helper
+bash build.sh                  # broker, both hook widths, WOW64 helper, early module
+'C:\Windows\System32\cmd.exe' /c tools\earlytest\build.bat   # early-import probe (once)
 bash tests/run.sh              # all cases
 bash tests/run.sh win32        # one case (see `bash tests/run.sh --list`)
 bash tests/run.sh --list       # every case name, one per line
@@ -50,6 +51,7 @@ broker.
 |---|---|---|
 | `chain` | `forktest.exe` (worker and child), policy `default pass` | the child forks a grandchild: `create=1 err=0` twice, and both children report `child parent=<broker pid>` |
 | `gate` | `cmd.exe /c type C:\Users\Public\sbxsecret.txt`, then `rootopen.exe` | control: `Access is denied` on the bare token; `file C:\Users\Public\* allow` makes the broker hand out `SECRET-42`; `file C:\Windows\win.ini deny` beats the token (`Access is denied`). `gate/rooted`: a root handle plus an **absolute** name opens (`rooted st=0x0` + `ROOTED-SECRET`) and a `deny` on that absolute name answers `st=0xc0000022` — the rules are exact so a concatenated key could not match |
+| `early` | `earlymain.exe` + `earlydep.dll` staged in `%LOCALAPPDATA%\SandboxBroker\early` (no `ALL APPLICATION PACKAGES` ACE), policy `file <dir>\* allow` | the static import is resolved during loader init: `dep=42`; the `SBX_NOEARLY` leg must *not* load it |
 | `reg` | `reg.exe query HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion /v ProgramFilesDir` | control: `Program Files` through an `SbxHandle`; `reg \REGISTRY\MACHINE\SOFTWARE\… deny` answers `Access is denied` |
 | `regcreate` | `reg.exe add HKCU\Software\SbxGate /v x /d 1 /f` | `reg \REGISTRY\USER\* deny` answers `Access is denied`; with `reg * allow` the key is created, the value reads back through a query and the key is deleted again |
 | `objrules` | `evtprobe.exe` (named event create/open) `keyedprobe.exe` (named keyed event) and `dirprobe.exe` (`RPC Control`), policy `event|keyed *sbx-*` and `dir RPC Control` allow then deny | with the allow rule both succeed; with the deny rule the create answers `Access is denied` and the broker logs the `event DENY` / `keyed DENY`; the directory opens under allow and answers `STATUS_ACCESS_DENIED` under `dir … deny` |

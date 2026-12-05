@@ -629,6 +629,48 @@ PE32 worker forking a PE32 child and is served by the same x64 broker — covere
 `cross32_32`. Native `NtCreateProcessEx` exists at both widths and is covered by `natex`
 (x64) and `natex32` (PE32 parent, PE32 native child).
 
+### 7.4 Early boot module (`sbbroker_early.dll`, x64)
+
+The Detours import patch is appended last, so the hook DLL's `DllMain` runs only after the
+whole static import closure has been mapped. A DLL the lowbox token cannot read (a venv `.pyd`,
+a CUDA DLL under the profile) therefore fails before any hook exists. `broker/src/early.rs`
+closes that window: while the child is suspended at loader stage 0 it maps a **freestanding**
+module (`tools/early/early.c`, `/NODEFAULTLIB`, imports only ntdll) and patches four ntdll
+stubs — `NtCreateFile`, `NtOpenFile`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile` —
+with a 14-byte `jmp [rip+0]` + hook address. The original stub bytes are copied verbatim into
+the module (the stub is self-contained; its SharedUserData address is absolute). Nothing runs
+in the child before the patch, and `LdrpDetectDetour` sees the prologue and falls back to serial
+loading.
+
+The broker serves these frames **before the handshake** (`server::Session::handshake`) and while
+waiting for `Armed` (`server::session`); `serve_one` is shared by both phases and by `serve`, so
+any answered frame kind can arrive at any point. The hook's own file stubs are not attached on
+x64 (`hook::install`, `early_owned`); the module stays the single relay for those four calls.
+
+Failure is not fatal: without the module (or with `SBX_NOEARLY`) the hook DLL route is what it
+was. Install is best-effort and logs why. 32-bit children keep the Detours/WOW64 path (§7.1/7.3);
+the early module is x64 only.
+
+Behavioural rules that keep the loader moving:
+
+- `NtOpenFile`/`NtCreateFile` ask the broker first, so deny rules still apply to files the token
+  could read itself.
+- the two attribute queries call the original first and relay **only `STATUS_ACCESS_DENIED`**. A
+  query is what the loader runs against files it has just mapped; a broker-side re-open from
+  another process can wait on the image oplock whose owner is the very thread blocked on the
+  reply. The token decides first; only a denied probe widens.
+- both the early module and the hook client share one reply ring, so they serialize whole
+  request/reply pairs on a lock word in the transport header (`transport::CHAN_LOCK_AT`). Without
+  it each reader steals the other's reply.
+- the reader's tail may never be ahead of the published head; `Endpoint::try_recv` and
+  `early.c:round_trip` put a desynced tail back to the head instead of running away through empty
+  slots.
+- the module is not the boundary: it only relays what the broker already allowed, and every
+  handle is opened by the broker on the final path (`server::Session::object_open`).
+
+Test: `tests/run.sh early` puts a statically imported DLL in a profile directory the token cannot
+read; the positive leg must load it, the `SBX_NOEARLY` leg must not.
+
 ## 8. Child spawn
 
 Two shapes, one sequence. `CreateProcessInternalW` (kernelbase — what every `CreateProcess*`
@@ -1161,6 +1203,7 @@ Each line is a real gap, not a caveat: nothing below is claimed fixed.
 | `PROCESS_DUP_HANDLE` by default | open product decision | the worker gets exactly `granted`, no DUP_HANDLE added, so a handle opened for `QUERY_LIMITED` cannot be duplicated from (`server::open_process`, §5.5). Asking for `0x40` works — the in-tree ceiling includes `PROCESS_ALL` — and whether the bit should be added unconditionally is the user's call |
 | dead relay family | removal recommended | kinds 11–18 + `relay.rs` + client shims are served and never called; dropping them changes the wire (`VERSION`), so it is its own change (§13.3) |
 | `parse_argv` errors | DONE | a bare `--` makes the next token the app, a dangling flag value and an unknown `--flag` before the app are errors (`broker/src/lib.rs:parse_argv`, `value`) |
+| learning mode | open, inspired by microsoft/mxc `learningModeLogging` | every access the broker denies under the default rule is recorded (resource, access mask, last component) into a denial log, enforcement unchanged, so a policy can be generated instead of guessed. It is the early module's loader traffic that makes this useful — today a missing grant shows up as `0xC0000142` with no resource named. `permissiveLearningMode` (log and allow) is the second step and is security-sensitive, so it must be its own switch. |
 | audit sink | open question | keep the local log, or ETW? |
 | further API classes | open question | sections, events, mutants go straight to the kernel; files and registry are covered |
 

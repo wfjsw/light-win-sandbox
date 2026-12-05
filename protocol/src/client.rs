@@ -172,11 +172,21 @@ fn dbg(tag: &str, kind: Kind) {
     };
 }
 
+/// Releases the cross-module channel lock on every path out of a request.
+struct ChanLock<'a>(&'a Endpoint);
+impl Drop for ChanLock<'_> {
+    fn drop(&mut self) {
+        self.0.unlock_channel();
+    }
+}
+
 impl Channel {
     fn call(&self, kind: Kind, session: u64, build: impl FnOnce(&mut Writer)) -> Result<Frame, String> {
         dbg("pre-lock", kind);
         let _guard = LOCK.lock().map_err(|_| "lock poisoned".to_string())?;
         dbg("locked", kind);
+        self.ep.lock_channel();
+        let _chan = ChanLock(&self.ep);
         let id = COUNTER.fetch_add(1, Ordering::SeqCst);
         let mut w = Writer::new();
         build(&mut w);
@@ -219,6 +229,8 @@ impl Channel {
     /// and answers nothing, so waiting would hold `LOCK` forever.
     fn post(&self, kind: Kind, session: u64, build: impl FnOnce(&mut Writer)) -> Result<(), String> {
         let _guard = LOCK.lock().map_err(|_| "lock poisoned".to_string())?;
+        self.ep.lock_channel();
+        let _chan = ChanLock(&self.ep);
         let id = COUNTER.fetch_add(1, Ordering::SeqCst);
         let mut w = Writer::new();
         build(&mut w);
@@ -235,7 +247,9 @@ pub fn call(kind: Kind, build: impl FnOnce(&mut Writer)) -> Result<Frame, String
 
 /// Tell the broker the detours are live and the worker may be released.
 pub fn armed() -> Result<(), String> {
-    CHANNEL.get().ok_or("not connected")?.post(Kind::Armed, 0, |_| {})
+    let ch = CHANNEL.get().ok_or("not connected")?;
+    ch.ep.set_armed();
+    ch.post(Kind::Armed, 0, |_| {})
 }
 
 pub fn open_process(target_pid: u32, desired_access: u32) -> Result<crate::OpenProcessRep, String> {

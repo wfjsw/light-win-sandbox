@@ -29,6 +29,7 @@ const ARMED_TIMEOUT_MS: u32 = 15_000;
 extern "system" {
     fn CloseHandle(h: HANDLE) -> i32;
     fn GetCurrentThread() -> HANDLE;
+    fn GetCurrentThreadId() -> u32;
     fn SetThreadPriority(h: HANDLE, prio: i32) -> i32;
     fn SetThreadAffinityMask(h: HANDLE, mask: usize) -> usize;
     fn GetProcessId(process: HANDLE) -> u32;
@@ -37,6 +38,7 @@ extern "system" {
     fn GetCurrentProcess() -> HANDLE;
     fn GetCurrentProcessId() -> u32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
+    fn WriteProcessMemory(process: HANDLE, at: *mut c_void, from: *const c_void, len: usize, wrote: *mut usize) -> i32;
     fn AssignProcessToJobObject(job: HANDLE, process: HANDLE) -> i32;
     fn DuplicateHandle(
         source_process: HANDLE,
@@ -77,6 +79,8 @@ pub struct Pending {
     rules: String,
     bind: mpsc::Sender<(u32, usize, crate::shm::Chan, bool)>,
     armed: mpsc::Receiver<bool>,
+    /// Staged early module, empty when not built.
+    early: String,
     join: Option<thread::JoinHandle<()>>,
     /// Set by `bind` when the arm path had to resume the worker's main thread
     /// itself (WOW64, or a late x64 remote arm). The caller must not resume again.
@@ -100,6 +104,7 @@ impl Pending {
             return Err("32-bit hook missing: sbbroker_hook32.dll".into());
         }
         let chan = crate::shm::build(process, &self.rules, !self.native)?;
+        let early = self.early.clone();
         // Fatal, not `unwrap_or(0)`: the patch below writes into the image.
         let image = if self.image != 0 { self.image } else { crate::spawn::image_base_checked(process)? };
         let dll = if is32 { &self.dll32 } else { &self.dll };
@@ -114,6 +119,31 @@ impl Pending {
         // problem). Best effort — without a payload the hook falls back to the remote
         // SbxInit thread, which is what this path did exclusively before.
         crate::shm::plant_payload(process, remote);
+        // Before anything can run: patch the child's ntdll file stubs so even the
+        // loader's own static import closure goes through the broker. Best effort —
+        // without it the injected hook still arms from the loader as before.
+        if !is32 && !early.is_empty() && std::env::var_os("SBX_NOEARLY").is_none() {
+            match crate::early::install(process, &early, remote) {
+                Ok((base, logfn)) => {
+                    eprintln!("[early] module at 0x{base:x} for pid {pid}");
+                    let at = (remote + std::mem::offset_of!(protocol::transport::InitBlock, early))
+                        as *mut c_void;
+                    let v = logfn as u64;
+                    let mut wrote = 0usize;
+                    unsafe {
+                        let ok = WriteProcessMemory(
+                            process,
+                            at,
+                            &v as *const u64 as *const c_void,
+                            8,
+                            &mut wrote,
+                        );
+                        eprintln!("[early] logfn={logfn:#x} at={at:p} ok={ok} wrote={wrote}");
+                    }
+                }
+                Err(e) => eprintln!("[early] pid {pid}: {e} (hook DLL route only)"),
+            }
+        }
         self.bind.send((pid, process as usize, chan, self.native)).map_err(|_| "session gone".to_string())?;
         if self.native {
             // kernelbase would create this directory itself; the gate creates it
@@ -175,7 +205,7 @@ pub fn arm(shared: &Arc<Shared>, pid: u32) -> Result<Pending, String> {
         session(&shared_clone, rx, armed_tx);
     });
 
-    Ok(Pending { native: false, image: 0, dll: shared.dll.clone(), dll32: shared.dll32.clone(), rules: shared.policy.lock().unwrap().rules.origin.clone(), bind: tx, armed: armed_rx, join: Some(join), main_resumed: false })
+    Ok(Pending { native: false, image: 0, dll: shared.dll.clone(), dll32: shared.dll32.clone(), early: shared.early.clone(), rules: shared.policy.lock().unwrap().rules.origin.clone(), bind: tx, armed: armed_rx, join: Some(join), main_resumed: false })
 }
 
 fn exit_code(handle: HANDLE) -> u32 {
@@ -236,24 +266,118 @@ fn session(
     // arming), so "the main thread is suspended, hence nothing can happen" is not
     // true for every width. Without the bound, a hook that never arms leaves this
     // thread waiting on an event no one will signal.
-    let armed_ok = match session.read_within(ARMED_TIMEOUT_MS) {
-        Ok(frame) if frame.kind == Kind::Armed => true,
-        Ok(frame) => {
-            eprintln!("[main] expected ARMED, got {:?}", frame.kind);
-            shared.log(&format!("[s] worker {worker_pid} expected ARMED, got {:?}", frame.kind));
-            false
+    //
+    // The early module relays the hook DLL's own bootstrap loads in this window, so
+    // an ObjectOpen can arrive before ARMED; serve it rather than call it a
+    // mismatch.
+    let started = std::time::Instant::now();
+    let armed_ok = loop {
+        let frame = match session.read_within(200) {
+            Ok(f) => f,
+            Err(e) => {
+                if started.elapsed().as_millis() < ARMED_TIMEOUT_MS as u128 {
+                    continue;
+                }
+                eprintln!("[main] armed read err: {e}");
+                shared.log(&format!(
+                    "[s] worker {worker_pid} not ARMED after {} ms: {e}",
+                    ARMED_TIMEOUT_MS
+                ));
+                break false;
+            }
+        };
+        if frame.kind == Kind::Armed {
+            break true;
         }
-        Err(e) => {
-            eprintln!("[main] armed read err: {e}");
-            shared.log(&format!(
-                "[s] worker {worker_pid} not ARMED after {} ms: {e}",
-                ARMED_TIMEOUT_MS
-            ));
-            false
+        match session.serve_one(frame) {
+            Ok(true) => {}
+            Ok(false) => break false,
+            Err(e) => {
+                eprintln!("[main] armed serve err: {e}");
+                shared.log(&format!("[s] worker {worker_pid} serve before ARMED: {e}"));
+                break false;
+            }
         }
     };
     eprintln!("[main] session armed_ok={armed_ok}");
     let _ = armed.send(armed_ok);
+
+    if armed_ok {
+        // GUI: the desktop exists before the worker; what is left here is the
+        // switch and the broker's window into it. `FindWindow` searches the
+        // calling thread's desktop, so the posting thread binds once and keeps
+        // the binding - a thread can change desktops exactly once.
+        let desk = *shared.desktop.lock().unwrap();
+        if let Some(desk) = desk {
+            if shared.show {
+                // A killed run leaves the session on a desktop whose object only
+                // our stale handle keeps alive; switching back there shows a dead
+                // screen. Treat an `sbx-*` input as stale and use `Default`.
+                let mut prev = crate::gui::input();
+                if let Some(h) = prev {
+                    if crate::gui::name_of(h).map(|n| n.starts_with("sbx-")).unwrap_or(false) {
+                        crate::gui::close(h);
+                        prev = None;
+                    }
+                }
+                match prev.or_else(|| crate::gui::open_by_name("Default")) {
+                    Some(prev) => {
+                        *shared.switch_back.lock().unwrap() = Some(prev);
+                        match crate::gui::switch_to(desk) {
+                            Ok(()) => shared.log("[gui] switched to the private desktop"),
+                            Err(e) => shared.log(&format!("[gui] {e}")),
+                        }
+                    }
+                    None => shared.log("[gui] no input desktop to switch from"),
+                }
+            }
+            if shared.clip || shared.post_class.is_some() {
+                shared.clip_run.store(true, Ordering::SeqCst);
+            }
+            if shared.clip {
+                // Worker side of the clipboard relay: it has to live on the
+                // worker desktop, because the station clipboard is per desktop.
+                // 150 ms is the clipboard's own pace; value dedupe kills the echo.
+                let shared = Arc::clone(shared);
+                let desk = desk as usize;
+                std::thread::spawn(move || {
+                    let desk = desk as *mut std::ffi::c_void;
+                    if !crate::gui::bind(desk) {
+                        shared.log("[gui] clip thread could not bind the desktop");
+                        return;
+                    }
+                    let mut last = String::new();
+                    while shared.clip_run.load(Ordering::SeqCst) {
+                        if let Some(t) = shared.clip_to_worker.lock().unwrap().take() {
+                            if t != last && crate::gui::clip_set(&t) {
+                                shared.log(&format!("[gui] clip user->worker {} bytes", t.len()));
+                                last = t;
+                            }
+                        }
+                        if let Some(t) = crate::gui::clip_text() {
+                            if t != last {
+                                *shared.clip_from_worker.lock().unwrap() = Some(t.clone());
+                                shared.log(&format!("[gui] clip worker->user {} bytes", t.len()));
+                                last = t;
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                    }
+                });
+            }
+            if let Some(class) = shared.post_class.clone() {
+                let shared = Arc::clone(shared);
+                let desk = desk as usize;
+                std::thread::spawn(move || {
+                    let win = crate::gui::post_when_found(desk as *mut std::ffi::c_void, &class, 10_000);
+                    match win {
+                        Some(w) => shared.log(&format!("[gui] posted WM_POSTED to {w:p}")),
+                        None => shared.log(&format!("[gui] no window of class {class}")),
+                    }
+                });
+            }
+        }
+    }
 
     let result = session.serve();
     if let Err(e) = result {
@@ -340,7 +464,26 @@ impl<'a> Session<'a> {
     /// lets the worker reject an ack that belongs to another session. The broker's
     /// own random nonce that used to sit here was never sent anywhere.
     fn handshake(&mut self, ms: u32) -> Result<(), String> {
-        let frame = self.read_within(ms).map_err(|e| e.to_string())?;
+        // The early hooks relay while the loader is still running, i.e. before the
+        // hook DLL exists and can say HELLO. Those frames are served here with the
+        // same dispatch the loop later uses; the section handle already proves the
+        // peer, so nothing is trusted less.
+        let frame = loop {
+            let frame = self.read_within(ms).map_err(|e| e.to_string())?;
+            if frame.kind == Kind::ObjectOpen {
+                let req = protocol::ObjectOpenReq::decode(&frame.payload).ok_or("short OPEN_OBJECT")?;
+                let payload = self.object_open(&req)?;
+                self.write(&protocol::Frame {
+                    kind: Kind::ObjectOpenReply,
+                    session: 0,
+                    req_id: frame.req_id,
+                    payload,
+                })
+                .map_err(|e| e.to_string())?;
+                continue;
+            }
+            break frame;
+        };
         if frame.kind != Kind::Hello {
             return Err(format!("first frame is {:?}, expected HELLO", frame.kind));
         }
@@ -470,34 +613,52 @@ impl<'a> Session<'a> {
         })
     }
 
+    /// Serve one frame. `Ok(false)` when it was `Bye` (the session is over).
+    ///
+    /// Shared by the ARMED wait and the main loop: the early module keeps relaying
+    /// the loader's own work while the hook is still bootstrapping, so *any*
+    /// answered frame can arrive before ARMED — not only an open.
+    fn serve_one(&mut self, frame: protocol::Frame) -> Result<bool, String> {
+        self.shared.log(&format!(
+            "[r] <- {:?} {} w={} h={}",
+            frame.kind,
+            frame.req_id,
+            self.worker_pid,
+            self.chan.ep.debug_state().4
+        ));
+        if frame.kind == Kind::Bye {
+            return Ok(false);
+        }
+        // Echo the worker's id verbatim: the hook matches replies against the id it
+        // generated and keeps reading otherwise. An offset scheme (`next_id`)
+        // desynced every call and deadlocked the hook under `LOCK`.
+        let reply_id = frame.req_id;
+        // A handler error (a garbled body, a failed step) used to end the loop
+        // silently. The broker process stayed alive, so the worker saw neither a
+        // reply nor a dead peer and blocked forever. Answer the frame's own failure
+        // shape instead and go on serving.
+        let (kind, body) = match self.dispatch(frame.kind, &frame.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                self.shared.log(&format!("[s] {:?} failed: {e}", frame.kind));
+                match (Self::reply_kind(frame.kind), Self::failure_body(frame.kind)) {
+                    (Some(k), Some(b)) => (k, b),
+                    _ => return Ok(true),
+                }
+            }
+        };
+        self.write(&protocol::Frame { kind, session: frame.session, req_id: reply_id, payload: body })
+            .map_err(|e| e.to_string())?;
+        self.shared.log(&format!("[w] -> {:?} {}", kind, reply_id));
+        Ok(true)
+    }
+
     fn serve(&mut self) -> Result<(), String> {
         loop {
             let frame = self.read().map_err(|e| e.to_string())?;
-            self.shared.log(&format!("[r] <- {:?} {} w={} h={}", frame.kind, frame.req_id, self.worker_pid, self.chan.ep.debug_state().4));
-            if frame.kind == Kind::Bye {
+            if !self.serve_one(frame)? {
                 return Ok(());
             }
-            // Echo the worker's id verbatim: the hook matches replies against the
-            // id it generated and keeps reading otherwise. An offset scheme
-            // (`next_id`) desynced every call and deadlocked the hook under `LOCK`.
-            let reply_id = frame.req_id;
-            // A handler error (a garbled body, a failed step) used to end `serve`
-            // silently. The broker process stayed alive, so the worker saw neither
-            // a reply nor a dead peer and blocked in `recv` forever. Answer the
-            // frame's own failure shape instead and go on serving.
-            let (kind, body) = match self.dispatch(frame.kind, &frame.payload) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.shared.log(&format!("[s] {:?} failed: {e}", frame.kind));
-                    match (Self::reply_kind(frame.kind), Self::failure_body(frame.kind)) {
-                        (Some(k), Some(b)) => (k, b),
-                        _ => continue,
-                    }
-                }
-            };
-            self.write(&protocol::Frame { kind, session: frame.session, req_id: reply_id, payload: body })
-                .map_err(|e| e.to_string())?;
-            self.shared.log(&format!("[w] -> {:?} {}", kind, reply_id));
         }
     }
 

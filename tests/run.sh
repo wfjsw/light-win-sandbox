@@ -38,7 +38,7 @@ ICACLS=$CROOT/Windows/System32/icacls.exe
 PUB_UNIX=$CROOT/Users/Public
 
 # The case list lives up here so `--list` works before any profile probing.
-CASES='chain gate reg ceiling storm kill bigframe ringstorm sbxbogus bypass filecreate regcreate objrules levels joblimits dll win32 win32_loop natex natex_ex natex_bogus natex32 cross64_32 cross32_64 cross32_32 attr32 reg32 console gui purge keep cpwnull'
+CASES='chain gate early reg ceiling storm kill bigframe ringstorm sbxbogus bypass filecreate regcreate objrules levels joblimits dll win32 win32_loop natex natex_ex natex_bogus natex32 cross64_32 cross32_64 cross32_32 attr32 reg32 console gui desk purge keep cpwnull'
 usage() {
   cat <<EOF
 usage: bash tests/run.sh [case ...]
@@ -314,6 +314,30 @@ file $LOG_WIN_BS\\rooted.log allow" "$PROBE_BS\\rootopen.exe" "$LOG_WIN_BS\\root
   printf '%s' "$out" | grep -q 'rooted st=0xc0000022' \
     && ok 'gate/rooted: deny applies to an absolute name through a root handle' \
     || bad gate/rooted "log: $(printf '%s' "$out" | tr '\n' '|')"
+}
+
+case_early() {
+  # A statically imported DLL in a profile directory the lowbox token cannot read
+  # is the one load an injected DLL can never cover: its DllMain runs only after
+  # the whole static import closure. Only the early ntdll-stub hooks can broker it.
+  local d="$LA_UNIX/SandboxBroker/early" dw="$LA_WIN/SandboxBroker/early" dwb out pol
+  dwb=${dw//\//\\}
+  mkdir -p "$d"
+  cp ../_probe/earlymain.exe ../_probe/earlydep.dll "$d/" || { bad early 'cannot stage'; return; }
+  pol="default pass
+file $dwb\\* allow"
+
+  out=$(cap run "$pol" "$dwb\\earlymain.exe"; cat "$CASE_OUT")
+  printf '%s' "$out" | grep -q 'dep=42' \
+    && ok 'early: brokered static import from a denied profile dir' \
+    || bad early "out: $out"
+
+  # Same child, early module off: the hook DLL arms from the loader, too late for
+  # the static import above.
+  out=$(cap env SBX_NOEARLY=1 run "$pol" "$dwb\\earlymain.exe"; cat "$CASE_OUT")
+  printf '%s' "$out" | grep -q 'dep=42' \
+    && bad early/noearly "loaded without early injection: $out" \
+    || ok 'early/noearly: hook DLL alone misses the static import'
 }
 
 case_reg() {
@@ -996,6 +1020,45 @@ case_console() {
   console_round shown SBX_CONSOLE=1
   console_round hidden SBX_NOWIN=1
 }
+
+case_desk() {
+  # Private desktop per worker: the worker's window must stay off `Default`, the
+  # broker must be able to reach it by class, and the clipboard must relay both
+  # ways. No `--show`: the test matrix then never takes the user's screen away
+  # (that switch is opt-in and was verified by hand). `deskwin` reports the
+  # station/desktop, the clipboard round trip and whether the post arrived.
+  local bg i plog
+  "$PROBE/setdesk.exe" Default >/dev/null 2>&1
+  pol 'default pass' > "$WORK_UNIX/policy.txt"
+  : > "$LOG_UNIX/desk.log"
+  "$PROBE/cliphost.exe" set hosttext >/dev/null 2>&1
+  timeout -k 5 90 "$BIN" --keep --policy "$WORK_WIN/policy.txt" --desktop --clip --post=sbxgui \
+      "$PROBE_BS/deskwin.exe" "$LOG_WIN_BS\\desk.log" 3000 >"$CASE_OUT" 2>&1 &
+  bg=$!
+  for i in $(seq 1 60); do
+    grep -q '\[gui\] desktop=' "$CASE_OUT" 2>/dev/null && break
+    sleep 0.1
+  done
+  local mid; mid=$("$PROBE/indesk.exe" 2>/dev/null | sed -n 's/^input=//p')
+  wait "$bg"
+  local out log; out=$(cat "$CASE_OUT"); log=$(cat "$LOG_WIN/desk.log" 2>/dev/null)
+  plog=$(broker_log)
+  printf '%s' "$out" | grep -q 'desktop=sbx-' \
+    && ok 'desk: worker runs on a private desktop' || bad desk "$out"
+  printf '%s' "$mid" | grep -q '^Default$' \
+    && ok 'desk: the user desktop stays in front' || bad desk "input mid=$mid"
+  printf '%s' "$log" | grep -q 'posted=1' \
+    && ok 'desk: the broker post reached the window' || bad desk "log: $log"
+  printf '%s' "$log" | grep -q 'clip_in=hosttext' \
+    && ok 'desk: user clipboard reached the worker' || bad desk "log: $log"
+  printf '%s' "$log" | grep -q 'clip_back=from-worker-' \
+    && ok 'desk: worker clipboard round-trips inside' || bad desk "log: $log"
+  "$PROBE/cliphost.exe" get 2>/dev/null | grep -q 'get=from-worker-' \
+    && ok 'desk: worker clipboard reached the user' || bad desk "clip: $("$PROBE/cliphost.exe" get)"
+  grep -q '\[gui\] posted WM_POSTED' "$plog" 2>/dev/null \
+    && ok 'desk: broker logged the post' || bad desk "log: $(tail -3 "$plog" 2>/dev/null)"
+}
+
 
 case_gui() {
   # A GUI worker must get a window station and a desktop off the stock ACLs: both

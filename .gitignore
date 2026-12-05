@@ -15,3 +15,10 @@ _sig/
 *.out
 .claude/run/scope.d
 *.obj
+*.dmp
+*.i64
+*.id0
+*.id1
+*.id2
+*.nam
+*.til

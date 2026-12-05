@@ -584,6 +584,17 @@ fn bootstrap() {
     // `armed` line still comes after the detours, so the ordering rule below
     // ("nothing may be logged before ARMED") holds — an open is not a logged line.
     log_open_once();
+    // Give the early module the same trace handle. After arming it owns the six
+    // file stubs, so a dead broker there would otherwise pass through silently.
+    unsafe {
+        let init = &*(block as *const protocol::transport::InitBlock);
+        let lh = LOG_HANDLE.load(Ordering::SeqCst);
+        tel(&format!("early log fn={:#x} h={:#x} block={block:#x}", init.early, lh));
+        if init.early != 0 {
+            let set: unsafe extern "system" fn(HANDLE) = std::mem::transmute(init.early);
+            set(lh as HANDLE);
+        }
+    }
     unsafe { watch_crashes() };
     // Diagnostics: connect and handshake but skip the Detours transaction.
     if std::env::var("SBX_NOINSTALL").is_err() && std::env::var_os("SBX_NOINSTALL").is_none() {
@@ -776,6 +787,20 @@ fn install() -> Result<(), String> {
     // Detours writes the trampoline back through the pointer only at commit, so
     // the `ppPointer` slots must outlive the transaction: a loop local would
     // still hold the *target* when it is read, and the stub would call itself.
+    // On x64 the early module patched the four file stubs before the loader ran.
+    // Attaching Detours again would copy a trampoline over the early jump and
+    // relay every call twice. Their slots stay resolved (and used by the 32-bit
+    // build unchanged), they are simply not attached.
+    let early_owned = |i: usize| {
+        WIDTH_64
+            && matches!(
+                specs[i].1,
+                b"NtCreateFile\0"
+                    | b"NtOpenFile\0"
+                    | b"NtQueryAttributesFile\0"
+                    | b"NtQueryFullAttributesFile\0"
+            )
+    };
     let mut targets: [*mut c_void; SLOTS] = [std::ptr::null_mut(); SLOTS];
     for i in 0..SLOTS {
         targets[i] = find_export(specs[i].0, specs[i].1);
@@ -800,6 +825,10 @@ fn install() -> Result<(), String> {
         // original function, which then looks like "stub never fires".
         let mut attached = String::new();
         for i in 0..SLOTS {
+            if early_owned(i) {
+                attached.push_str(&format!(" {i}:early"));
+                continue;
+            }
             if targets[i].is_null() {
                 attached.push_str(&format!(" {}:missing", i));
                 continue;

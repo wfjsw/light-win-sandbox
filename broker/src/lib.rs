@@ -32,11 +32,13 @@
 //! lowbox token is derived from the caller's own token.
 
 mod acl;
+mod early;
 mod objects;
 mod paths;
 mod rules;
 mod policy;
 mod shm;
+pub mod gui;
 mod relay;
 mod server;
 mod spawn;
@@ -51,12 +53,38 @@ use std::sync::{Arc, Mutex};
 
 use spawn::HANDLE;
 
+/// Diagnostic entry point: create the proxy window before any broker state exists.
+pub fn wintest() {
+    if std::env::var("SBX_WINTEST_DESK").is_ok() {
+        match gui::create("wt-desk", std::ptr::null_mut()) {
+            Ok(d) => { eprintln!("[wintest] desktop {d:p}"); gui::close(d); }
+            Err(e) => eprintln!("[wintest] desktop failed: {e}"),
+        }
+    }
+    if std::env::var("SBX_WINTEST_CLIP").is_ok() {
+        eprintln!("[wintest] clip1={:?}", gui::clip_text().map(|s| s.len()));
+    }
+    match gui::create_proxy() {
+        Some(w) => {
+            eprintln!("[wintest] window {w:p}");
+            if std::env::var("SBX_WINTEST_CLIP2").is_ok() {
+                eprintln!("[wintest] clip2={:?}", gui::clip_text().map(|s| s.len()));
+            }
+            unsafe { gui::destroy_proxy(w) };
+        }
+        None => eprintln!("[wintest] failed"),
+    }
+}
+
 pub struct Shared {
     pub token: HANDLE,
     pub job: HANDLE,
     pub dll: String,
     /// 32-bit hook for WOW64 children; empty when not built.
     pub dll32: String,
+    /// Freestanding early module mapped before any thread runs; empty when not
+    /// built (the loader then only gets the hook DLL route).
+    pub early: String,
     /// Staged relay helper image (see `relay.rs`).
     pub helper: String,
     pub relay: Mutex<relay::Jobs>,
@@ -67,6 +95,23 @@ pub struct Shared {
     /// its own pid, so both sides derive the same name independently.
     pub pipe_base: String,
     pub seq: AtomicU64,
+    /// Private desktop handle and its name, created before the spawn and closed after.
+    pub desktop: Mutex<Option<HANDLE>>,
+    pub desktop_name: Mutex<Option<String>>,
+    /// The desktop the session switched away from, if `--show` moved it.
+    pub switch_back: Mutex<Option<HANDLE>>,
+    pub show: bool,
+    pub post_class: Option<String>,
+    pub clip: bool,
+    /// One-slot handoff each way for the clipboard relay, and its stop flag.
+    pub clip_to_worker: Mutex<Option<String>>,
+    pub clip_from_worker: Mutex<Option<String>>,
+    pub clip_run: std::sync::atomic::AtomicBool,
+    /// Proxy window on the user desktop (0 when off).
+    pub proxy_win: std::sync::atomic::AtomicUsize,
+    pub proxy_on: bool,
+    /// The caller's wait loop does the exit wait (GUI runs need the worker alive).
+    pub defer_wait: bool,
     pub policy: Mutex<policy::Policy>,
     log: Mutex<File>,
 }
@@ -86,10 +131,15 @@ extern "system" {
     fn DuplicateHandle(src: HANDLE, h: HANDLE, dst: HANDLE, out: *mut HANDLE, access: u32, inherit: i32, options: u32) -> i32;
     fn GetExitCodeProcess(process: HANDLE, code: *mut u32) -> i32;
     fn WaitForSingleObject(handle: HANDLE, millis: u32) -> u32;
+    fn MsgWaitForMultipleObjects(count: u32, handles: *const HANDLE, wait_all: i32,
+        millis: u32, mask: u32) -> u32;
     fn CloseHandle(h: HANDLE) -> i32;
 }
 
 const INFINITE: u32 = 0xFFFF_FFFF;
+/// `QS_ALLINPUT`: wake on every kind of window message, not just one class.
+const QS_ALLINPUT: u32 = 0x04FF;
+const WAIT_OBJECT_0: u32 = 0;
 
 /// What [`run`] launches, and how.
 ///
@@ -129,6 +179,16 @@ pub struct Config {
     pub no_job: bool,
     /// Keep the stage and work directories (and the `temp`/`keep` profile).
     pub keep: bool,
+    /// Create a desktop for the worker; an empty string asks for a generated name.
+    pub desktop: Option<String>,
+    /// Switch the session to that desktop while the run holds it.
+    pub show: bool,
+    /// Window class the broker posts `WM_POSTED` into once it appears.
+    pub post: Option<String>,
+    /// Relay the clipboard between the worker desktop and the user desktop.
+    pub clip: bool,
+    /// Mirror the worker window into a window on the user desktop.
+    pub proxy: bool,
 }
 
 impl Default for Config {
@@ -153,6 +213,11 @@ impl Default for Config {
             job_ui: spawn::ui_set("all").unwrap_or(0),
             no_job: false,
             keep: false,
+            desktop: None,
+            show: false,
+            post: None,
+            clip: false,
+            proxy: false,
         }
     }
 }
@@ -230,6 +295,11 @@ fn parse_argv(argv: &[String]) -> Result<Config, Error> {
     let mut job_ui = spawn::ui_set("all").unwrap_or(0);
     let mut no_job = false;
     let mut keep = false;
+    let mut desktop: Option<String> = None;
+    let mut show = false;
+    let mut post: Option<String> = None;
+    let mut clip = false;
+    let mut proxy = false;
 
     let mut i = 0;
     let mut after_dash = false;
@@ -275,6 +345,12 @@ fn parse_argv(argv: &[String]) -> Result<Config, Error> {
                 job_prio = p;
             }
             "--job-ui" => job_ui = spawn::ui_set(value(argv, &mut i, "--job-ui")?).ok_or("bad --job-ui")?,
+            "--desktop" => desktop = Some(String::new()),
+            "--show" => show = true,
+            other if other.starts_with("--desktop=") => desktop = Some(other[10..].to_string()),
+            other if other.starts_with("--post=") => post = Some(other[7..].to_string()),
+            "--clip" => clip = true,
+            "--proxy" => proxy = true,
             // An unknown `--flag` is a typo far more often than an app name, and
             // silently running `/c` with a flag as argv[0] hides it; a single-dash
             // token stays an app because no short options exist.
@@ -300,6 +376,11 @@ fn parse_argv(argv: &[String]) -> Result<Config, Error> {
         job_ui,
         no_job,
         keep,
+        desktop,
+        show,
+        post,
+        clip,
+        proxy,
     })
 }
 
@@ -381,7 +462,10 @@ pub fn run(config: Config) -> Result<i32, Error> {
 }
 
 fn run_inner(config: &Config) -> Result<(), Error> {
+    let t_start = std::time::Instant::now();
     let args = config;
+    macro_rules! stage { ($n:expr) => { if std::env::var("SBX_PROXY_AT").map(|v| v == $n).unwrap_or(false) { if let Some(w) = gui::create_proxy() { eprintln!("[bisect] stage {} ok {w:p}", $n); unsafe { gui::destroy_proxy(w) }; } else { eprintln!("[bisect] stage {} failed", $n); } } }; }
+    stage!("1");
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
@@ -401,11 +485,13 @@ fn run_inner(config: &Config) -> Result<(), Error> {
         }
     };
     let rules = rules::Rules::load(&policy_path)?;
+    stage!("2");
 
     let restricted_sid = args.level.grant_sid("S-1-0-0");
     eprintln!("[main] level={} keep={} restricted_sid={restricted_sid}", args.level.name(), args.keep);
     let dump_it = std::env::var("SBX_DUMP").is_ok();
     let token: HANDLE = token::token_for_level(args.level)?;
+    stage!("3");
     if dump_it {
         token::dump(token);
     }
@@ -453,11 +539,23 @@ fn run_inner(config: &Config) -> Result<(), Error> {
         String::new()
     };
 
+    // The early module rides next to the hook in the stage dir: the broker maps it
+    // by path, so both are covered by the same staging.
+    let source_early = exe_dir.join("sbbroker_early.dll");
+    let staged_early = if source_early.is_file() && !as_is {
+        acl::stage_hook(&source_early, "sbbroker_early.dll")?.to_string_lossy().into_owned()
+    } else if source_early.is_file() {
+        source_early.to_string_lossy().into_owned()
+    } else {
+        String::new()
+    };
+
     // The relay helper: every launch a worker asks for starts here instead of the
     // requested image, so it only has to be readable and executable by the lowbox.
     // The relay helper is gone; `helper` now names the hook DLL so anything
     // still reading it gets a real path.
     let staged_helper = staged.clone();
+    stage!("4");
     if dump_it {
         let (handle, err) = spawn::open_as(token, staged_helper.to_str().unwrap_or_default());
         eprintln!("[main] open helper as worker token: h={handle:?} err={err}");
@@ -492,9 +590,17 @@ fn run_inner(config: &Config) -> Result<(), Error> {
     NO_JOB.store(args.no_job, Ordering::SeqCst);
 
 
-    let job_cfg = spawn::JobCfg { procs: args.job_procs, mem_mb: args.job_mem_mb, prio: args.job_prio, ui: args.job_ui };
+    // The clipboard relay needs the station clipboard, which the default job UI
+    // limits forbid (HANDLES + both clipboard bits).
+    // A GUI-ish run gets the station clipboard and the class atom table, on the
+    // shared desktop just as much as on a private one; everything else stays on.
+    let gui_run = args.clip || args.proxy || args.post.is_some() || args.desktop.is_some();
+    let job_ui = if gui_run { spawn::ui_allow_clip(args.job_ui) } else { args.job_ui };
+    let job_cfg = spawn::JobCfg { procs: args.job_procs, mem_mb: args.job_mem_mb, prio: args.job_prio, ui: job_ui };
     let job = spawn::create_job(&job_cfg)?;
+    stage!("5");
     // Startup canary: the same 32-bit helper that adopt later spawns. If this
+    stage!("5a");
     // one succeeds, the block is a state of the session, not the binary.
     {
         extern "system" {
@@ -524,6 +630,7 @@ fn run_inner(config: &Config) -> Result<(), Error> {
         job,
         dll: staged.to_string_lossy().into_owned(),
         dll32: staged32.clone(),
+        early: staged_early.clone(),
         helper: staged_helper.to_string_lossy().into_owned(),
         relay: Mutex::new(relay::Jobs::default()),
         hit_log: args
@@ -534,11 +641,54 @@ fn run_inner(config: &Config) -> Result<(), Error> {
         broker_pid,
         pipe_base: protocol::pipe_base(broker_pid),
         seq: AtomicU64::new(1),
+        desktop: Mutex::new(None),
+        desktop_name: Mutex::new(None),
+        switch_back: Mutex::new(None),
+        show: args.show,
+        post_class: args.post.clone(),
+        clip: args.clip,
+        clip_to_worker: Mutex::new(None),
+        clip_from_worker: Mutex::new(None),
+        clip_run: std::sync::atomic::AtomicBool::new(false),
+        proxy_win: std::sync::atomic::AtomicUsize::new(0),
+        proxy_on: args.proxy,
+        defer_wait: args.proxy || args.clip,
         policy: Mutex::new(policy::Policy::new(rules)),
         log: Mutex::new(log),
     });
 
+    // The desktop has to exist before the worker does: its name goes into the
+    // child STARTUPINFO. A bare `--desktop` gets a per-broker name so a stale
+    // desktop from an killed run cannot be adopted by accident.
+    // `--proxy` needs a desktop of its own.
+    let want_desktop = args.desktop.clone().or_else(|| args.proxy.then(|| String::new()));
+    if let Some(name) = want_desktop {
+        let name = if name.is_empty() { format!("sbx-{broker_pid}") } else { name };
+        let desk = gui::create(&name, std::ptr::null_mut())?;
+        *shared.desktop.lock().unwrap() = Some(desk);
+        *shared.desktop_name.lock().unwrap() = Some(name.clone());
+        eprintln!("[gui] desktop={name} handle={desk:p}");
+        match gui::open_by_name(&name) {
+            Some(d) => { eprintln!("[gui] reopen ok {d:p}"); gui::close(d); }
+            None => eprintln!("[gui] reopen failed"),
+        }
+    }
+    // The window is created here, before the spawn: `CreateWindowExW` on the main
+    // thread after a `CreateProcessAsUserW` crashed with a user-callback exception
+    // (measured, and 5 bisect stages isolate it to the spawn), while the same call
+    // before the spawn is fine. It belongs to this thread, which pumps it in the
+    // wait loop below; the mirror thread only blits into it.
+    if shared.proxy_on {
+        match crate::gui::create_proxy() {
+            Some(w) => {
+                shared.proxy_win.store(w as usize, Ordering::SeqCst);
+                shared.log("[gui] proxy window up");
+            }
+            None => shared.log("[gui] proxy window failed"),
+        }
+    }
     shared.log(&format!("broker {broker_pid} up, package {restricted_sid}, stage {staged:?}, work {work_root:?}"));
+    stage!("5b");
     // One guard, one statement: `Mutex` is not reentrant, so a second `lock()` in
     // the same expression deadlocks.
     {
@@ -570,6 +720,7 @@ fn run_inner(config: &Config) -> Result<(), Error> {
             }
         });
     eprintln!("[main] app={:?} direct={direct:?}", args.app);
+    eprintln!("[t] before spawn {:?}", t_start.elapsed());
     let root: HANDLE;
     if args.probe || direct.is_none() {
         let cmd_exe = format!(
@@ -587,14 +738,107 @@ fn run_inner(config: &Config) -> Result<(), Error> {
         let app = direct.expect("checked");
         root = spawn_worker(&shared, &app, &cmdline_for(&app, &args.app_args), &args.cwd)?;
     }
+    stage!("5c");
+    eprintln!("[t] after spawn_worker {:?}", t_start.elapsed());
 
     shared.log("serving; Ctrl+C to tear the tree down");
+    stage!("6");
+    // The mirror runs on this thread: it created the proxy window and pumps it, and
+    // `EnumDesktopWindows` on the worker desktop answered ERROR_INVALID_HANDLE from a
+    // second thread (the creating thread enumerates it fine), so there is no worker
+    // thread at all here.
+    let mut mirror = match shared.proxy_win.load(Ordering::SeqCst) {
+        0 => None,
+        pw => (*shared.desktop.lock().unwrap()).map(|desk| {
+            crate::gui::Mirror::new(
+                desk as *mut std::ffi::c_void,
+                &shared.post_class.clone().unwrap_or_else(|| "sbxgui".to_string()),
+                pw as *mut std::ffi::c_void,
+            )
+        }),
+    };
     // The root worker is the lease, not the job: the job object never signals
     // while the broker itself is a member of it, so waiting on it hung forever.
     unsafe {
         { let mut cc = 0u32; eprintln!("[main] wait-on={:p} ok={}", root, GetExitCodeProcess(root, &mut cc)); }
-        WaitForSingleObject(root, INFINITE);
+        if shared.clip || shared.proxy_on {
+            // Clipboard relay, user side: this thread lives on `Default`, the
+            // worker-side thread on the private desktop, and the station clipboard
+            // is per desktop, so both halves have to exist. A single slot each way
+            // plus value dedupe is enough; the clip's own pace is seconds.
+            let mut last = String::new();
+            if gui::trace_on() { eprintln!("[gui] loop enter proxy_on={} mirror={}", shared.proxy_on, mirror.is_some()); }
+            let mut n = 0u32;
+            loop {
+                n += 1;
+                // Wait on the worker *and* on the message queue. Waiting only on
+                // the process meant messages were drained once per timeout, so a
+                // drag arrived in 60 ms bursts; now a message returns immediately.
+                let w = unsafe {
+                    MsgWaitForMultipleObjects(1, &root, 0, 60, QS_ALLINPUT)
+                };
+                if gui::trace_on() { eprintln!("[gui] it={n} wait={w}"); }
+                if w == WAIT_OBJECT_0 {
+                    break;
+                }
+                if w == WAIT_OBJECT_0 + 1 {
+                    if shared.proxy_on { crate::gui::pump(); }
+                }
+                if let Some(t) = shared.clip_from_worker.lock().unwrap().take() {
+                    if t != last && crate::gui::clip_set(&t) {
+                        shared.log(&format!("[gui] clip worker->user {} bytes", t.len()));
+                        last = t;
+                    }
+                }
+                if std::env::var("SBX_NOMIRROR").is_err() {
+                    match mirror.as_mut() {
+                        Some(m) => { let _ = m.tick(); }
+                        None => { if gui::trace_on() { eprintln!("[gui] no mirror"); } }
+                    }
+                }
+                if shared.proxy_on && std::env::var("SBX_NOPUMP").is_err() { crate::gui::pump(); }
+                if std::env::var("SBX_NOCLIPREAD").is_err() {
+                    if let Some(t) = crate::gui::clip_text() {
+                        if shared.clip && t != last {
+                            *shared.clip_to_worker.lock().unwrap() = Some(t.clone());
+                            shared.log(&format!("[gui] clip user->worker {} bytes", t.len()));
+                            last = t;
+                        }
+                    }
+                }
+            }
+            shared.clip_run.store(false, Ordering::SeqCst);
+        } else {
+            WaitForSingleObject(root, INFINITE);
+        }
+        if shared.defer_wait {
+            let (wait, code) = spawn::wait_exit(root, 1500);
+            eprintln!("[main] worker wait={wait} exit=0x{code:08x}");
+            spawn::drain_stdout(1500);
+        }
         CloseHandle(root);
+    }
+    // Hand the user's desktop back first: a run that died holding the switch
+    // would otherwise leave them on a screen with no taskbar.
+    unsafe {
+        if let Some(back) = shared.switch_back.lock().unwrap().take() {
+            // A killed run can leave the session on a desktop that no longer
+            // exists; switching there then fails and the screen stays dead, so
+            // fall back to `Default` by name.
+            if gui::switch_to(back).is_err() {
+                if let Some(def) = gui::open_by_name("Default") {
+                    let _ = gui::switch_to(def);
+                    CloseHandle(def);
+                }
+            }
+            CloseHandle(back);
+        }
+        gui::close(shared.desktop.lock().unwrap().unwrap_or(std::ptr::null_mut()));
+    }
+    let proxy = shared.proxy_win.load(Ordering::SeqCst) as *mut std::ffi::c_void;
+    if !proxy.is_null() {
+        shared.log(&format!("[gui] proxy frames={}", crate::gui::FRAMES.load(Ordering::SeqCst)));
+        unsafe { crate::gui::destroy_proxy(proxy) };
     }
     shared.log("root worker gone, broker exit");
     // Nothing of ours stays behind unless the caller asked for it: the stage and
@@ -623,6 +867,8 @@ pub fn protocol_wide(s: &str) -> Vec<u16> {
 }
 
 fn spawn_worker(shared: &Arc<Shared>, app: &str, cmdline: &str, cwd: &str) -> Result<HANDLE, String> {
+    let t_start = std::time::Instant::now();
+    let desktop = shared.desktop_name.lock().unwrap().clone();
     // The pipe name is derived from the worker's pid, so creation comes first
     // and arming second; the child is still suspended meanwhile.
     let spawned = spawn::spawn_suspended(
@@ -636,6 +882,7 @@ fn spawn_worker(shared: &Arc<Shared>, app: &str, cmdline: &str, cwd: &str) -> Re
         &shared.hit_log,
         &shared.pipe_base,
         &shared.restricted_sid,
+        desktop.as_deref(),
     )?;
     eprintln!("[main] spawned pid={}", spawned.pid);
 
@@ -700,12 +947,21 @@ fn spawn_worker(shared: &Arc<Shared>, app: &str, cmdline: &str, cwd: &str) -> Re
     // worker armed from its own loader, so a second `LoadLibrary` is not needed for
     // the arm — but a worker that exits fast (nativeparent.exe) can be gone before
     // this call, and then it used to kill an otherwise healthy run.
-    if let Err(e) = spawn::inject(spawned.process, spawned.thread, if spawned.dll.is_empty() { &shared.dll } else { &spawned.dll }) {
+    // The wiring check is a *blocking* remote LoadLibraryW, and under a GUI worker
+    // that has already started it waits for the loader lock the application holds:
+    // measured 4 s for a 4 s probe, i.e. the whole run — the caller's wait loop then
+    // began after the window was gone. `shm::start` already loaded the hook and the
+    // arm came from the worker's own loader, so the check is skipped for GUI runs.
+    eprintln!("[t] before inject {:?}", t_start.elapsed());
+    if shared.defer_wait {
+        eprintln!("[main] inject skipped (GUI run)");
+    } else if let Err(e) = spawn::inject(spawned.process, spawned.thread, if spawned.dll.is_empty() { &shared.dll } else { &spawned.dll }) {
         eprintln!("[main] inject returned err={e} (worker already armed, continuing)");
     }
     // Hand the pid+process to the session thread so it can verify the peer. The
     // ceiling registration happened before the arm (see above, it must not wait
     // for this point); this is the point where the session takes the peer over.
+    eprintln!("[t] after inject {:?}", t_start.elapsed());
     shared.log(&format!("worker pid {} spawned", spawned.pid));
     eprintln!("[main] bound pid={}", spawned.pid);
     // Ordering invariant: the worker's *application* code must not run before the
@@ -722,7 +978,9 @@ fn spawn_worker(shared: &Arc<Shared>, app: &str, cmdline: &str, cwd: &str) -> Re
     // arm. What still has to hold in every case is that ARMED precedes the
     // worker's application code; a missing ARMED is logged and the worker is
     // resumed anyway (the import patch arms it a moment later, from the loader).
+    eprintln!("[t] before wait_armed {:?}", t_start.elapsed());
     let armed = pending.wait_armed(10_000);
+    eprintln!("[t] after wait_armed={armed} {:?}", t_start.elapsed());
     eprintln!("[main] armed={armed}");
     if !armed {
         shared.log(&format!("[main] worker {} not ARMED within 10 s", spawned.pid));
@@ -760,6 +1018,16 @@ fn spawn_worker(shared: &Arc<Shared>, app: &str, cmdline: &str, cwd: &str) -> Re
         }
     }
 
+    // A GUI run returns here with the worker still alive: the caller's wait loop
+    // has to tick the mirror while the window exists, and a window is gone by the
+    // time this function's blocking wait would return (the first GUI attempt
+    // enumerated a dead desktop and always found zero windows).
+    if shared.defer_wait {
+        // `Pending` joins the session thread on drop, i.e. blocks until the worker
+        // exits; the caller.s loop already waits for that.
+        pending.detach();
+        return Ok(root);
+    }
     let (wait, code) = spawn::wait_exit(root, 1500);
     eprintln!("[main] worker wait={wait} exit=0x{code:08x}");
     // Let the stdout pump finish before the broker tears down: bounded, because a

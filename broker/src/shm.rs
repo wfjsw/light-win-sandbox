@@ -475,6 +475,7 @@ pub fn build(process: HANDLE, rules: &str, inline: bool) -> Result<Chan, String>
             std_out: std[1],
             std_err: std[2],
             flags: { let _ = inline; protocol::transport::INIT_INLINE_BOOT },
+            early: 0,
         };
         let mut written = 0usize;
         if WriteProcessMemory(

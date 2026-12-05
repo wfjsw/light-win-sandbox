@@ -6,7 +6,12 @@
 //!     [--] APP [ARG…]
 
 fn main() {
-    let outcome = sbbroker::Config::from_env().and_then(sbbroker::run);
+    // Before any window exists: awareness cannot be raised retroactively.
+    sbbroker::gui::become_dpi_aware();
+
+    let cfg = sbbroker::Config::from_env();
+    if std::env::var("SBX_WINTEST").is_ok() { sbbroker::wintest(); return; }
+    let outcome = cfg.and_then(sbbroker::run);
     match outcome {
         Ok(code) => std::process::exit(code),
         // The error-path purge already ran inside `run`; only the report is left.

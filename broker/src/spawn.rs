@@ -1,5 +1,5 @@
-//! Worker creation: job, suspended process under the lowbox token, Detours
-//! import-table patch, then resume. The pipe must already be armed when
+//! Worker creation: job, suspended process under the lowbox token, early ntdll
+//! stub patch (x64, `early.rs`) plus the Detours import-table patch, then resume. The pipe must already be armed when
 //! `resume` runs — the new worker connects before it does anything else.
 
 use std::ffi::c_void;
@@ -346,6 +346,18 @@ pub fn ui_set(name: &str) -> Option<u32> {
         }
         _ => return None,
     })
+}
+
+/// Clear the UI limits that make the station clipboard unusable: with
+/// `HANDLES` set a member cannot touch a foreign USER handle at all, and the two
+/// clipboard bits stop `OpenClipboard` from seeing the other job's data. A clip
+/// relay cannot work with any of the three (measured: `SetClipboardData` answers
+/// ACCESS_DENIED; `--job-ui none` fixes it).
+/// `GLOBALATOMS` goes too: a window class registered through the global atom table
+/// is what makes a foreign `FindWindowW` find it at all.
+pub fn ui_allow_clip(mask: u32) -> u32 {
+    mask & !(JOB_OBJECT_UILIMIT_HANDLES | JOB_OBJECT_UILIMIT_READCLIPBOARD
+        | JOB_OBJECT_UILIMIT_WRITECLIPBOARD | JOB_OBJECT_UILIMIT_GLOBALATOMS)
 }
 
 pub fn create_job(cfg: &JobCfg) -> Result<HANDLE, String> {
@@ -882,10 +894,16 @@ pub fn spawn_suspended(
     hit_log: &str,
     pipe_base: &str,
     restricted_sid: &str,
+    desktop: Option<&str>,
 ) -> Result<Spawned, String> {
     unsafe {
         let mut si: StartupInfoW = std::mem::zeroed();
         si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+        // The desktop name has to outlive the create call below.
+        let desktop_w = desktop.map(wide);
+        if let Some(d) = desktop_w.as_ref() {
+            si.desktop = d.as_ptr() as *mut u16;
+        }
         // Handles that exist only for this child: closed again right after the
         // create call, whatever its outcome. Before that they were neither closed
         // nor non-inheritable, so every spawn left a duplicate of the caller's
@@ -1797,10 +1815,10 @@ mod tests {
         let miss = r"Z:\sbx-no-such-dir
 o-such.exe";
         // One warm-up: the first call allocates the CRT/loader bits it keeps.
-        let _ = spawn_suspended(std::ptr::null_mut(), std::ptr::null_mut(), "d.dll", "", miss, miss, r"C:\", "", "", "");
+        let _ = spawn_suspended(std::ptr::null_mut(), std::ptr::null_mut(), "d.dll", "", miss, miss, r"C:\", "", "", "", None);
         let before = count();
         for _ in 0..50 {
-            assert!(spawn_suspended(std::ptr::null_mut(), std::ptr::null_mut(), "d.dll", "", miss, miss, r"C:\", "", "", "").is_err());
+            assert!(spawn_suspended(std::ptr::null_mut(), std::ptr::null_mut(), "d.dll", "", miss, miss, r"C:\", "", "", "", None).is_err());
         }
         let after = count();
         assert!(after <= before + 4, "handle count grew from {before} to {after} over 50 failing spawns");

@@ -15,4 +15,5 @@ cp -f target/i686-pc-windows-msvc/release/sbbroker_hook.dll target/release/sbbro
 if [ ! -f target/release/sbxpatch32.exe ]; then
     'C:\Windows\System32\cmd.exe' /c "tools\patch32\build.bat"
 fi
-echo "built sbbroker.exe + sbbroker_hook{,_32}.dll + sbxpatch32.exe"
+'C:\Windows\System32\cmd.exe' /c "tools\early\build.bat"
+echo "built sbbroker.exe + sbbroker_hook{,_32}.dll + sbxpatch32.exe + sbbroker_early.dll"
