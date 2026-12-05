@@ -1915,10 +1915,10 @@ mod tests {
         let miss = r"Z:\sbx-no-such-dir
 o-such.exe";
         // One warm-up: the first call allocates the CRT/loader bits it keeps.
-        let _ = spawn_suspended(std::ptr::null_mut(), std::ptr::null_mut(), "d.dll", "", miss, miss, r"C:\", "", "", "", None);
+        let _ = spawn_suspended(std::ptr::null_mut(), std::ptr::null_mut(), "d.dll", "", miss, miss, r"C:\", "", "", "", None, None);
         let before = count();
         for _ in 0..50 {
-            assert!(spawn_suspended(std::ptr::null_mut(), std::ptr::null_mut(), "d.dll", "", miss, miss, r"C:\", "", "", "", None).is_err());
+            assert!(spawn_suspended(std::ptr::null_mut(), std::ptr::null_mut(), "d.dll", "", miss, miss, r"C:\", "", "", "", None, None).is_err());
         }
         let after = count();
         assert!(after <= before + 4, "handle count grew from {before} to {after} over 50 failing spawns");
