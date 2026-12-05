@@ -67,7 +67,13 @@ win2unix() { # C:\Users\x -> /c/Users/x (the CROOT may be /mnt/c, so use its roo
     *) printf '%s' "$p" ;;
   esac
 }
-unix2win() { printf '%s:/%s' "$(printf '%s' "${CROOT##*/}" | tr 'a-z' 'A-Z')" "${1#"$CROOT"/}" ; }
+unix2win() {
+  local p="${1//\\//}"
+  case "$p" in
+    [A-Za-z]:/*) printf '%s:/%s' "$(printf '%s' "${p%%:*}" | tr 'a-z' 'A-Z')" "${p#?:/}" ;;
+    *) printf '%s:/%s' "$(printf '%s' "${CROOT##*/}" | tr 'a-z' 'A-Z')" "${p#"$CROOT"/}" ;;
+  esac
+}
 
 # %LOCALAPPDATA% holds the gate secret, the policy scratch and the probe logs.
 # `C:\Users\*` is not a usable default on a shared box: `CodexSandbox*` profiles
@@ -178,8 +184,11 @@ trap cleanup EXIT
 # and the allow lines have to come *before* the case's `default`: rules are
 # first-match, so a default placed earlier would swallow them.
 pol() {
-  printf 'file %s* allow\nfile %s* allow\n' "$LOG_WIN_BS" "$TEMP_WIN_BS"
+  # Case rules come first (first match wins), then the bookkeeping allows, then
+  # the default. A case rule like `file C:\Windows\win.ini deny` must be able to
+  # beat the blanket Windows allow.
   printf '%s\n' "$1" | grep -v '^default '
+  printf 'file %s* allow\nfile %s* allow\nfile C:\\Windows\\* allow\n' "$LOG_WIN_BS" "$TEMP_WIN_BS"
   printf '%s\n' "$1" | grep '^default ' | tail -1
 }
 
@@ -188,6 +197,11 @@ run() { # run <policy-text> <app> [args...]
   pol "$policy" > "$WORK_UNIX/policy.txt"
   FORKTEST_LOG="$LOG_WIN/forktest.log" KILLTEST_LOG="$LOG_WIN/killtest.log" \
     timeout -k 5 40 "$BIN" --keep --policy "$WORK_WIN/policy.txt" --cwd 'C:\Windows\System32' "$@" 2>/dev/null
+}
+
+run_noearly() { # run with the early module disabled (env can't see shell functions)
+  local policy="$1"; shift
+  ( export SBX_NOEARLY=1; run "$policy" "$@" )
 }
 
 run_err() { # like run, but keeps stderr: the broker reports its own pid there
@@ -317,27 +331,31 @@ file $LOG_WIN_BS\\rooted.log allow" "$PROBE_BS\\rootopen.exe" "$LOG_WIN_BS\\root
 }
 
 case_early() {
-  # A statically imported DLL in a profile directory the lowbox token cannot read
-  # is the one load an injected DLL can never cover: its DllMain runs only after
-  # the whole static import closure. Only the early ntdll-stub hooks can broker it.
-  local d="$LA_UNIX/SandboxBroker/early" dw="$LA_WIN/SandboxBroker/early" dwb out pol
+  # The static import is resolved by the loader, and the injected DLL's DllMain
+  # runs only after the whole import closure. The broker log proves *which* path
+  # served it: early-module requests carry an id in the high half of the id space
+  # (bit 62), hook-client requests stay small.
+  local d="$LA_UNIX/SandboxBroker/early" dw="$LA_WIN/SandboxBroker/early" dwb out pol blog id
   dwb=${dw//\//\\}
   mkdir -p "$d"
   cp ../_probe/earlymain.exe ../_probe/earlydep.dll "$d/" || { bad early 'cannot stage'; return; }
   pol="default pass
 file $dwb\\* allow"
 
-  out=$(cap run "$pol" "$dwb\\earlymain.exe"; cat "$CASE_OUT")
-  printf '%s' "$out" | grep -q 'dep=42' \
-    && ok 'early: brokered static import from a denied profile dir' \
-    || bad early "out: $out"
+  out=$(cap run "$pol" "$dwb\\earlymain.exe"; cat "$CASE_OUT"); broker_log >/dev/null
+  id=$(awk 'toupper($0) ~ /EARLYDEP/ { print prev; exit } $2 == "<-" { prev = $4 }' target/release/sbbroker.log 2>/dev/null)
+  printf '%s' "$out" | grep -q 'dep=42' && [ -n "$id" ] && [ "$id" -gt 4000000000000000000 ] \
+    && ok 'early: loader static import brokered before the hook arms' \
+    || bad early "out=$out id=$id"
 
-  # Same child, early module off: the hook DLL arms from the loader, too late for
-  # the static import above.
-  out=$(cap env SBX_NOEARLY=1 run "$pol" "$dwb\\earlymain.exe"; cat "$CASE_OUT")
-  printf '%s' "$out" | grep -q 'dep=42' \
-    && bad early/noearly "loaded without early injection: $out" \
-    || ok 'early/noearly: hook DLL alone misses the static import'
+  # Same child, early module off: it still loads (the token can read the staged
+  # dir), but the import is served by the hook client after arming, not by the
+  # early module.
+  out=$(cap run_noearly "$pol" "$dwb\\earlymain.exe"; cat "$CASE_OUT"); broker_log >/dev/null
+  id=$(awk 'toupper($0) ~ /EARLYDEP/ { print prev; exit } $2 == "<-" { prev = $4 }' target/release/sbbroker.log 2>/dev/null)
+  printf '%s' "$out" | grep -q 'dep=42' && [ -z "$id" ] \
+    && ok 'early/noearly: import loaded before the hook even arms, no relay' \
+    || bad early/noearly "out=$out id=$id"
 }
 
 case_reg() {
@@ -762,9 +780,8 @@ case_dll() {
   local plog="$LOG_UNIX/wrotestage.log"
   : > "$plog"
   printf 'file %s* allow
-file %s* allow
 default pass
-' "$TEMP_WIN_BS" "$LOG_WIN_BS" > "$WORK_UNIX/policy.txt"
+' "$LOG_WIN_BS" > "$WORK_UNIX/policy.txt"
   cap timeout -k 5 40 "$BIN" --keep --policy "$WORK_WIN/policy.txt" --cwd 'C:\Windows\System32'     "$PROBE_BS\wrotestage.exe" "$LOG_WIN_BS\wrotestage.log"
   out=$(cat "$plog")
   printf '%s' "$out" | grep -q 'write st=0xc0000022' \
@@ -866,7 +883,7 @@ natex_round() { # <no|ex>
   # cp carries the source DACL (D:), which is not the dir's: reset it to the
   # dir's inheritable ACEs, or the token cannot read the image.
   "$ICACLS" "$LOG_WIN/nc.exe" /reset >/dev/null
-  printf 'file C:\\Windows\\* allow\nfile C:\\Users\\Public\\* allow\nfile %s* allow\nreg * allow\ndefault deny\n' "$LOG_WIN_BS" > "$pwf"
+  printf 'file C:\\Windows\\* allow\nfile C:\\Users\\Public\\* allow\nfile \\Device\\Condrv\\* allow\nfile \\Reference* allow\nfile \\Connect* allow\nfile %s* allow\nreg * allow\ndefault deny\n' "$LOG_WIN_BS" > "$pwf"
   printf 'file %s* allow
 ' "$TEMP_WIN_BS" >> "$pwf"
   : > "$plog"
@@ -1107,7 +1124,7 @@ case_natex32() {
   local app_bs=${PROBE//\//\\}
   cp "$PROBE/nativechild32.exe" "$LOG_UNIX/nc32.exe"
   "$ICACLS" "$LOG_WIN/nc32.exe" /reset >/dev/null
-  printf 'file C:\\Windows\\* allow\nfile C:\\Users\\Public\\* allow\nfile %s* allow\nreg * allow\ndefault deny\n' "$LOG_WIN_BS" > "$pwf"
+  printf 'file C:\\Windows\\* allow\nfile C:\\Users\\Public\\* allow\nfile \\Device\\Condrv\\* allow\nfile \\Reference* allow\nfile \\Connect* allow\nfile %s* allow\nreg * allow\ndefault deny\n' "$LOG_WIN_BS" > "$pwf"
   printf 'file %s* allow
 ' "$TEMP_WIN_BS" >> "$pwf"
   : > "$plog"

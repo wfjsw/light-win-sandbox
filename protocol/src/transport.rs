@@ -363,6 +363,9 @@ pub struct InitBlock {
     /// mapped. The hook hands it the trace handle after arming so the early
     /// stubs can record a dead broker (they own those six calls by then).
     pub early: u64,
+    /// Worker-side section view the hook mapped, written by `client::attach`
+    /// once (diagnostic).
+    pub hook_base: u64,
 }
 
 /// `InitBlock::flags` bit 0 — see above.

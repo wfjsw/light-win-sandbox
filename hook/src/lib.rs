@@ -589,7 +589,6 @@ fn bootstrap() {
     unsafe {
         let init = &*(block as *const protocol::transport::InitBlock);
         let lh = LOG_HANDLE.load(Ordering::SeqCst);
-        tel(&format!("early log fn={:#x} h={:#x} block={block:#x}", init.early, lh));
         if init.early != 0 {
             let set: unsafe extern "system" fn(HANDLE) = std::mem::transmute(init.early);
             set(lh as HANDLE);

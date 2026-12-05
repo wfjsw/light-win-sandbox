@@ -91,6 +91,7 @@ fn short_fail<T>(r: Result<T, String>) -> Result<T, String> {
 
 /// Called from the hook's injected entry point with the block the broker wrote.
 pub fn attach(init: *const InitBlock) -> Result<(), String> {
+    let raw = init as *mut InitBlock;
     let init = unsafe { &*init };
     let mut size = crate::transport::SIZE;
     let mut base: *mut c_void = std::ptr::null_mut();
@@ -121,6 +122,7 @@ pub fn attach(init: *const InitBlock) -> Result<(), String> {
     if !ep.magic_ok() {
         return Err("magic".into());
     }
+    unsafe { std::ptr::addr_of_mut!((*raw).hook_base).write_volatile(base as usize as u64) };
     BROKER.store(init.broker as usize, Ordering::Relaxed);
     STD[0].store(init.std_in as usize, Ordering::Relaxed);
     STD[1].store(init.std_out as usize, Ordering::Relaxed);

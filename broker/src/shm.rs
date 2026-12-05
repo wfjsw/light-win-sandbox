@@ -474,8 +474,9 @@ pub fn build(process: HANDLE, rules: &str, inline: bool) -> Result<Chan, String>
             std_in: std[0],
             std_out: std[1],
             std_err: std[2],
-            flags: { let _ = inline; protocol::transport::INIT_INLINE_BOOT },
+            flags: if inline { protocol::transport::INIT_INLINE_BOOT } else { 0 },
             early: 0,
+            hook_base: 0,
         };
         let mut written = 0usize;
         if WriteProcessMemory(
@@ -1062,6 +1063,26 @@ pub fn start(
             }
         }
         eprintln!("[shm] loader released, ldr published after {} ms", released.elapsed().as_millis());
+        // `Peb.Ldr` is published long before kernel32 is mapped, and the fallback
+        // thread below calls `LoadLibraryW` at *our* kernel32 address inside the
+        // child. An adopted child can therefore reach the thread with k32 still
+        // absent and exit 0xC0000142 in it. Wait until the child has a kernel32,
+        // or until its own loader (import patch) has mapped the hook — in that
+        // case no fallback thread is needed at all.
+        let mut need_fallback = true;
+        loop {
+            if module_base(process, dll).map(|b| b != 0).unwrap_or(false) {
+                need_fallback = false;
+                break;
+            }
+            if module_base(process, "kernel32.dll").map(|b| b != 0).unwrap_or(false)
+                || std::time::Instant::now() >= deadline
+            {
+                break;
+            }
+            std::thread::sleep(POLL);
+        }
+        if need_fallback {
         let remote = unsafe {
             VirtualAllocEx(
                 process,
@@ -1129,6 +1150,7 @@ pub fn start(
             if waited == WAIT_OBJECT_0 && code & 0x8000_0000 != 0 {
                 eprintln!("[shm] remote LoadLibraryW exit=0x{code:08x} (patch/payload arms this child)");
             }
+        }
         }
     }
     arm(process, is32, dll, block_addr, deadline)?;

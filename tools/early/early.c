@@ -70,9 +70,7 @@ typedef void *PVOID;
 /* Shared with the injected hook (protocol::transport::CHAN_LOCK_AT): both read
  * the same reply ring, so only one may have a request in flight. */
 #define CHAN_LOCK 0x30
-/* Set by the injected hook once its detours are live. Until then the token
- * decides and only denied accesses are relayed — the loader keeps the exact
- * behaviour it had before early injection; policy applies to the running app. */
+/* Set by the injected hook once its detours are live (diagnostic/ordering). */
 #define ARMED_AT 0x38
 
 #define CTL_MAGIC 0x314C4354584253ull /* "SBXTCL1" */
@@ -202,37 +200,28 @@ static int broker_dead(EARLY_CTL *c)
     return NtWaitForSingleObject((HANDLE)(ULONG_PTR)c->broker, 0, &z) == STATUS_SUCCESS;
 }
 
-/* 1 = event, 2 = broker died (caller drains once), 0 = no reply. */
+/* 1 = reply may be available, 2 = broker died (caller drains once), 0 = none.
+ * Polls at 100 ms instead of trusting a single wake: the event is shared with
+ * the hook client, and a signal can be consumed by the other waiter. A lost
+ * wake then costs one poll, not the whole 20 s deadline. */
 static int wait_reply(EARLY_CTL *c)
 {
-    LARGE_INTEGER_ to;
-    to.QuadPart = REPLY_TIMEOUT_100NS;
-    if (c->broker) {
-        HANDLE hs[2];
-        hs[0] = (HANDLE)(ULONG_PTR)c->ev_in;
-        hs[1] = (HANDLE)(ULONG_PTR)c->broker;
-        NTSTATUS w = NtWaitForMultipleObjects(2, hs, 0 /*WaitAny*/, 0, &to);
+    for (int i = 0; i < 200; i++) {
+        LARGE_INTEGER_ to;
+        to.QuadPart = -1000000; /* 100 ms */
+        NTSTATUS w = NtWaitForSingleObject((HANDLE)(ULONG_PTR)c->ev_in, 0, &to);
         if (w == STATUS_SUCCESS)
             return 1;
-        if (w == 1) {
+        if (w != STATUS_TIMEOUT)
+            break;
+        if (broker_dead(c)) {
             note_dead_once(c);
             return 2;
         }
-        note_dead_once(c);
-        c->dead = 1;
-        return 0;
     }
-    NTSTATUS w = NtWaitForSingleObject((HANDLE)(ULONG_PTR)c->ev_in, 0, &to);
-    if (w == STATUS_SUCCESS)
-        return 1;
     note_dead_once(c);
     c->dead = 1;
     return 0;
-}
-
-static int is_armed(EARLY_CTL *c)
-{
-    return c->view && *(volatile unsigned long long *)((ULONG_PTR)c->view + ARMED_AT) != 0;
 }
 
 static int ensure(EARLY_CTL *c)
@@ -410,14 +399,18 @@ static unsigned long round_trip_locked(EARLY_CTL *c, unsigned long len)
     }
 }
 
-static unsigned long round_trip(EARLY_CTL *c, unsigned long len)
+/* The channel lock covers frame build, publish, wait and the reply decode: the
+ * hook client publishes on the same ring, and a build that starts outside the
+ * lock could overwrite a frame that is already published (Hello). */
+static void chan_lock(EARLY_CTL *c)
 {
     volatile unsigned long *pl = (volatile unsigned long *)(ULONG_PTR)(c->view + CHAN_LOCK);
     while (_InterlockedCompareExchange(pl, 1, 0) != 0)
         _mm_pause();
-    unsigned long n = round_trip_locked(c, len);
-    _InterlockedExchange(pl, 0);
-    return n;
+}
+static void chan_unlock(EARLY_CTL *c)
+{
+    _InterlockedExchange((volatile unsigned long *)(ULONG_PTR)(c->view + CHAN_LOCK), 0);
 }
 
 typedef NTSTATUS(NTAPI *P_OPEN)(HANDLE *, ULONG, OBJECT_ATTRIBUTES_ *, IO_STATUS_BLOCK_ *, ULONG, ULONG);
@@ -435,6 +428,11 @@ static NTSTATUS answer_open(EARLY_CTL *c, unsigned long plen, HANDLE *out, IO_ST
     if (action == ACT_PASS)
         return fallback;
     NTSTATUS st = (NTSTATUS)*(unsigned long *)(c->rx + HEADER_LEN + 4);
+    /* The broker could not open a path it allowed (device-shaped names, unusual
+     * rooted objects): the caller's own token may still resolve it. A deny is
+     * definitive and is returned as-is. */
+    if (action != ACT_DENY && st < 0)
+        return fallback;
     unsigned long long handle = rd64(c->rx + HEADER_LEN + 4 + 8);
     unsigned long long info = rd64(c->rx + HEADER_LEN + 4 + 16);
     unsigned long dlen = *(unsigned long *)(c->rx + HEADER_LEN + 4 + 24);
@@ -460,7 +458,7 @@ static NTSTATUS answer_query(EARLY_CTL *c, unsigned long plen, PVOID out, unsign
     NTSTATUS st = (NTSTATUS)*(unsigned long *)(c->rx + HEADER_LEN + 4);
     unsigned long dlen = *(unsigned long *)(c->rx + HEADER_LEN + 4 + 24);
     if (!NT_SUCCESS(st))
-        return st;
+        return fallback;
     if (dlen != expect || plen < 4 + 4 + 8 + 8 + 4 + dlen)
         return fallback;
     memcpy(out, c->rx + HEADER_LEN + 4 + 28, dlen);
@@ -473,25 +471,23 @@ static NTSTATUS hook_open(EARLY_CTL *c, HANDLE *out, ULONG access, OBJECT_ATTRIB
     P_OPEN orig = (P_OPEN)(ULONG_PTR)c->orig[1];
     if (!oa || !out)
         return orig(out, access, oa, iosb, share, options);
-    if (!is_armed(c)) {
-        NTSTATUS pre = orig(out, access, oa, iosb, share, options);
-        if (pre != STATUS_ACCESS_DENIED)
-            return pre;
-    }
     lock(c);
     NTSTATUS st;
     if (!ensure(c) || c->dead) {
         unlock(c);
         return orig(out, access, oa, iosb, share, options);
     }
+    chan_lock(c);
     unsigned long len = build_open(c, OPEN_FILE, access, oa, 0, 0, 0, share, 1 /*FILE_OPEN*/, options,
                                    0, 0, 0, 0);
-    unsigned long plen = round_trip(c, len);
+    unsigned long plen = round_trip_locked(c, len);
     if (!plen) {
+        chan_unlock(c);
         unlock(c);
         return orig(out, access, oa, iosb, share, options);
     }
     st = answer_open(c, plen, out, iosb, (NTSTATUS)0x7fffffff);
+    chan_unlock(c);
     unlock(c);
     if (st == (NTSTATUS)0x7fffffff)
         return orig(out, access, oa, iosb, share, options);
@@ -506,12 +502,6 @@ static NTSTATUS hook_create(EARLY_CTL *c, HANDLE *out, ULONG access, OBJECT_ATTR
     if (!oa || !out)
         return orig(out, access, oa, iosb, allocation, file_attributes, share, disposition, options, ea,
                     ea_length);
-    if (!is_armed(c)) {
-        NTSTATUS pre = orig(out, access, oa, iosb, allocation, file_attributes, share, disposition, options,
-                            ea, ea_length);
-        if (pre != STATUS_ACCESS_DENIED)
-            return pre;
-    }
     unsigned long long alloc = allocation ? (unsigned long long)*allocation : 0;
     lock(c);
     NTSTATUS st;
@@ -520,15 +510,18 @@ static NTSTATUS hook_create(EARLY_CTL *c, HANDLE *out, ULONG access, OBJECT_ATTR
         return orig(out, access, oa, iosb, allocation, file_attributes, share, disposition, options, ea,
                     ea_length);
     }
+    chan_lock(c);
     unsigned long len = build_open(c, OPEN_FILE, access, oa, 0, alloc, file_attributes, share,
                                    disposition, options, 0, 0, 0, 0);
-    unsigned long plen = round_trip(c, len);
+    unsigned long plen = round_trip_locked(c, len);
     if (!plen) {
+        chan_unlock(c);
         unlock(c);
         return orig(out, access, oa, iosb, allocation, file_attributes, share, disposition, options, ea,
                     ea_length);
     }
     st = answer_open(c, plen, out, iosb, (NTSTATUS)0x7fffffff);
+    chan_unlock(c);
     unlock(c);
     if (st == (NTSTATUS)0x7fffffff)
         return orig(out, access, oa, iosb, allocation, file_attributes, share, disposition, options, ea,
@@ -554,13 +547,16 @@ static NTSTATUS hook_query(EARLY_CTL *c, unsigned long idx, unsigned long query,
         unlock(c);
         return orig(oa, out);
     }
+    chan_lock(c);
     unsigned long len = build_open(c, OPEN_FILE, 0, oa, query, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    unsigned long plen = round_trip(c, len);
+    unsigned long plen = round_trip_locked(c, len);
     if (!plen) {
+        chan_unlock(c);
         unlock(c);
         return orig(oa, out);
     }
     st = answer_query(c, plen, out, expect, (NTSTATUS)0x7fffffff);
+    chan_unlock(c);
     unlock(c);
     if (st == (NTSTATUS)0x7fffffff)
         return orig(oa, out);

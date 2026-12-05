@@ -131,14 +131,13 @@ impl Pending {
                     let v = logfn as u64;
                     let mut wrote = 0usize;
                     unsafe {
-                        let ok = WriteProcessMemory(
+                        WriteProcessMemory(
                             process,
                             at,
                             &v as *const u64 as *const c_void,
                             8,
                             &mut wrote,
                         );
-                        eprintln!("[early] logfn={logfn:#x} at={at:p} ok={ok} wrote={wrote}");
                     }
                 }
                 Err(e) => eprintln!("[early] pid {pid}: {e} (hook DLL route only)"),
@@ -471,6 +470,10 @@ impl<'a> Session<'a> {
         let frame = loop {
             let frame = self.read_within(ms).map_err(|e| e.to_string())?;
             if frame.kind == Kind::ObjectOpen {
+                self.shared.log(&format!(
+                    "[r] <- ObjectOpen {} w={} (pre-hello)",
+                    frame.req_id, self.worker_pid
+                ));
                 let req = protocol::ObjectOpenReq::decode(&frame.payload).ok_or("short OPEN_OBJECT")?;
                 let payload = self.object_open(&req)?;
                 self.write(&protocol::Frame {
@@ -860,9 +863,6 @@ impl<'a> Session<'a> {
         }
 
         pending.native = native;
-        // Every adopted child bootstraps inline in `DllMain`. That is what keeps the
-        // hook ahead of the child's first instruction, and it works at any depth now
-        // that a reparented child gets a console of its own (see `stub_cpw`).
         if let Err(e) = pending.bind(pid, process) {
             self.shared.log(&format!("[s] adopt bind: {e}"));
             let mut code = 0u32;
